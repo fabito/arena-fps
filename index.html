@@ -283,6 +283,24 @@
   #paused.show { display: grid; }
   #paused div { font-size: 13px; letter-spacing: .16em; opacity: .8; }
   #paused strong { display: block; font-size: 24px; margin-bottom: 10px; letter-spacing: .1em; }
+  /* Deliberately freeing the cursor is a lighter state than losing focus: keep
+     the view readable, because the match is still running without you. */
+  /* No blur here on purpose: you're still in the match, so you need to be able
+     to see what's happening to you while your cursor is elsewhere. */
+  #paused.free { background: rgba(6,9,13,.28); backdrop-filter: none; }
+  #paused.free strong { color: var(--accent); }
+  #paused .warn { display: block; margin-top: 14px; font-size: 11px; color: var(--danger); opacity: .95; }
+  #paused kbd {
+    background: rgba(255,255,255,.12); border: 1px solid rgba(255,255,255,.2);
+    border-bottom-width: 2px; border-radius: 4px; padding: 1px 7px;
+    font: inherit; font-size: 12px;
+  }
+
+  /* Small persistent reminder that the toggle exists. */
+  #lockhint {
+    position: absolute; left: 20px; top: 40px;
+    font-size: 10px; letter-spacing: .14em; opacity: .3;
+  }
 </style>
 </head>
 <body>
@@ -290,6 +308,7 @@
 <!-- ======================= in-game HUD ======================= -->
 <div id="hud">
   <div id="netinfo">connecting…</div>
+  <div id="lockhint">` FREE CURSOR</div>
 
   <div id="crosshair">
     <span class="t"></span><span class="b"></span>
@@ -341,7 +360,7 @@
 
 <!-- ======================= pause / focus-lost ======================= -->
 <div id="paused">
-  <div>
+  <div id="paused-body">
     <strong>PAUSED</strong>
     click to resume
   </div>
@@ -371,6 +390,7 @@
       <div><kbd>Q</kbd></div><div>last weapon</div>
       <div><kbd>R</kbd></div><div>reload</div>
       <div><kbd>M</kbd></div><div>mute sound</div>
+      <div><kbd>`</kbd> or <kbd>L</kbd></div><div>toggle cursor lock</div>
       <div><kbd>Esc</kbd></div><div>release mouse</div>
     </div>
   </div>

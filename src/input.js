@@ -31,10 +31,21 @@ export class Input {
 
     this.sensitivity = 0.0022;
 
-    /** @type {Set<(locked:boolean)=>void>} */
+    /** @type {Set<(locked:boolean, reason:string)=>void>} */
     this._lockListeners = new Set();
     /** @type {Map<string, Set<()=>void>>} */
     this._keyPressListeners = new Map();
+    /** Keys that fire even when we DON'T hold the cursor. See _bind(). */
+    this._globalKeyListeners = new Map();
+
+    /**
+     * Why we last lost the cursor. The distinction matters:
+     *   'toggle'  - the player asked for it, so offer a one-key way back
+     *   'system'  - Esc or alt-tab took it, and Chrome then refuses to re-lock
+     *               for about a second, so we must ask for a click instead
+     */
+    this.releaseReason = 'system';
+    this.lockFailed = false;
 
     this._bind();
   }
@@ -42,7 +53,16 @@ export class Input {
   _bind() {
     // --- keyboard ---
     window.addEventListener('keydown', (e) => {
-      // Only capture keys while we own the mouse, so typing in the menu works.
+      // Global keys are handled BEFORE the lock check, because the whole point
+      // of the cursor toggle is to work while the cursor is free.
+      if (this._globalKeyListeners.has(e.code) && !isTyping()) {
+        e.preventDefault();
+        this._globalKeyListeners.get(e.code).forEach((fn) => fn());
+        return;
+      }
+
+      // Otherwise only capture keys while we own the mouse, so typing in the
+      // menu works.
       if (!this.locked) return;
 
       // Stop Space scrolling the page and Ctrl/Cmd combos leaking through.
@@ -99,19 +119,23 @@ export class Input {
     // --- pointer lock lifecycle ---
     document.addEventListener('pointerlockchange', () => {
       this.locked = document.pointerLockElement === this.canvas;
-      if (!this.locked) {
+      if (this.locked) {
+        this.lockFailed = false;
+      } else {
         this.keys.clear();
         this.mouseDown = false;
         this.rightDown = false;
         this.wheelDelta = 0;
         this.deltaX = this.deltaY = 0;
       }
-      this._lockListeners.forEach((fn) => fn(this.locked));
+      this._lockListeners.forEach((fn) => fn(this.locked, this.releaseReason));
     });
 
     document.addEventListener('pointerlockerror', () => {
-      console.warn('[input] pointer lock request failed');
-      this._lockListeners.forEach((fn) => fn(false));
+      // Almost always Chrome's cooldown after an Esc-initiated exit. Not fatal:
+      // a click still works, so tell the UI to say so.
+      this.lockFailed = true;
+      this._lockListeners.forEach((fn) => fn(false, this.releaseReason));
     });
   }
 
@@ -146,11 +170,36 @@ export class Input {
     });
   }
 
-  releaseLock() {
+  releaseLock(reason = 'system') {
+    this.releaseReason = reason;
     document.exitPointerLock?.();
   }
 
+  /**
+   * Shift-lock style toggle: free the cursor, or take it back.
+   *
+   * Releasing is always allowed. Re-locking needs a user gesture, and a keydown
+   * IS one — so this works, EXCEPT in the ~1s after the user pressed Esc, where
+   * Chrome deliberately ignores the request. `lockFailed` covers that case.
+   *
+   * @returns {boolean} true if we asked for the cursor, false if we let it go
+   */
+  toggleLock() {
+    if (this.locked) {
+      this.releaseLock('toggle');
+      return false;
+    }
+    this.requestLock();
+    return true;
+  }
+
   onLockChange(fn) { this._lockListeners.add(fn); }
+
+  /** Register a key that fires regardless of whether we hold the cursor. */
+  onGlobalPress(code, fn) {
+    if (!this._globalKeyListeners.has(code)) this._globalKeyListeners.set(code, new Set());
+    this._globalKeyListeners.get(code).add(fn);
+  }
 
   /** Register a callback for a single key-down edge (no auto-repeat). */
   onPress(code, fn) {
@@ -197,4 +246,10 @@ export class Input {
 
   get sprinting() { return this.isDown('ShiftLeft') || this.isDown('ShiftRight'); }
   get jumping() { return this.isDown('Space'); }
+}
+
+/** Don't steal keystrokes while the player is filling in the name field. */
+function isTyping() {
+  const el = document.activeElement;
+  return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
 }

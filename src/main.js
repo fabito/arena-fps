@@ -129,6 +129,8 @@ function flashNetInfo(text) {
 
 const menu = document.getElementById('menu');
 const paused = document.getElementById('paused');
+const pausedBody = document.getElementById('paused-body');
+const lockHint = document.getElementById('lockhint');
 const nameInput = document.getElementById('name-input');
 const playBtn = document.getElementById('play-btn');
 const menuStatus = document.getElementById('menu-status');
@@ -184,9 +186,47 @@ paused.addEventListener('click', () => {
   input.requestLock();
 });
 
-input.onLockChange((locked) => {
+// ---------------------------------------------------------------------------
+// Cursor lock toggle ("shift lock")
+//
+// Shift is already sprint, so the toggle lives on ` and L. Both are registered
+// as GLOBAL keys — ordinary key handlers only run while we hold the cursor,
+// which would make a toggle a one-way trip.
+//
+// The match keeps running while your cursor is free. This is multiplayer: there
+// is nothing to pause, and you are standing still in the open. The overlay says
+// so rather than pretending otherwise.
+// ---------------------------------------------------------------------------
+
+function toggleCursorLock() {
   if (!state.started) return;
+  audio.unlock();
+  audio.uiClick();
+  input.toggleLock();
+}
+
+input.onGlobalPress('Backquote', toggleCursorLock);
+input.onGlobalPress('KeyL', toggleCursorLock);
+
+input.onLockChange((locked, reason) => {
+  if (!state.started) return;
+
   paused.classList.toggle('show', !locked);
+  lockHint.style.display = locked ? '' : 'none';
+
+  if (locked) return;
+
+  // Two different situations, two different instructions.
+  const freedOnPurpose = reason === 'toggle' && !input.lockFailed;
+  paused.classList.toggle('free', freedOnPurpose);
+
+  pausedBody.innerHTML = freedOnPurpose
+    ? `<strong>CURSOR FREE</strong>
+       press <kbd>\`</kbd> or <kbd>L</kbd> to recapture — or click
+       <span class="warn">you are still in the match</span>`
+    : `<strong>PAUSED</strong>
+       click to resume
+       ${input.lockFailed ? '<span class="warn">the browser blocked recapture — a click is required</span>' : ''}`;
 });
 
 // ---------------------------------------------------------------------------
