@@ -48,6 +48,7 @@ export class Net {
       ws.onopen = () => {
         clearTimeout(timeout);
         this.connected = true;
+        this._startKeepalive();
         if (!settled) { settled = true; resolve(); }
       };
 
@@ -58,6 +59,7 @@ export class Net {
 
       ws.onclose = (e) => {
         this.connected = false;
+        this._stopKeepalive();
         this._emit('disconnected', { code: e.code, reason: e.reason });
       };
 
@@ -80,6 +82,29 @@ export class Net {
         this._emit(msg.type, msg);
       };
     });
+  }
+
+  /**
+   * Keepalive on a timer, deliberately NOT tied to the frame loop.
+   *
+   * State uploads ride on requestAnimationFrame, which browsers stop completely
+   * for background tabs. Without this, alt-tabbing for 15 seconds tripped the
+   * server's idle timeout and silently killed the session. Timers are throttled
+   * in background tabs but not stopped, so a 4s interval comfortably beats a
+   * 15s timeout.
+   */
+  _startKeepalive() {
+    this._stopKeepalive();
+    this._keepalive = setInterval(() => {
+      if (this.ws?.readyState === WebSocket.OPEN) this.send(MSG.PING);
+    }, 4000);
+  }
+
+  _stopKeepalive() {
+    if (this._keepalive) {
+      clearInterval(this._keepalive);
+      this._keepalive = null;
+    }
   }
 
   /** @param {string} type @param {(data:any)=>void} fn */
@@ -114,11 +139,12 @@ export class Net {
    * Upload our position at most once per tick. Called every frame; the rate
    * limit lives here so callers don't have to think about it.
    */
-  sendState(player, flags, now = performance.now()) {
+  sendState(player, flags, now = performance.now(), weaponSlot = 1) {
     if (now - this._lastStateSent < TICK_MS) return;
     this._lastStateSent = now;
 
     this.send(MSG.STATE, {
+      w: weaponSlot,
       // Two decimals is ~1cm of precision. Nobody can see the difference and
       // it roughly halves the payload versus full float precision.
       p: [r2(player.position.x), r2(player.position.y), r2(player.position.z)],
@@ -128,15 +154,24 @@ export class Net {
     });
   }
 
-  shoot(from, to) {
+  /**
+   * @param {THREE.Vector3} from
+   * @param {THREE.Vector3[]} tos one endpoint per pellet
+   * @param {string} weaponId
+   */
+  shoot(from, tos, weaponId) {
     this.send(MSG.SHOOT, {
       from: [r2(from.x), r2(from.y), r2(from.z)],
-      to: [r2(to.x), r2(to.y), r2(to.z)],
+      tos: tos.map((t) => [r2(t.x), r2(t.y), r2(t.z)]),
+      w: weaponId,
     });
   }
 
-  reportHit(targetId, amount, headshot) {
-    this.send(MSG.HIT, { target: targetId, amount, headshot });
+  reportHit(targetId, amount, headshot, push = null) {
+    this.send(MSG.HIT, {
+      target: targetId, amount, headshot,
+      push: push ? push.map(r2) : undefined,
+    });
   }
 
   reportDeath(killerId, headshot) {
@@ -144,6 +179,7 @@ export class Net {
   }
 
   close() {
+    this._stopKeepalive();
     this.ws?.close(1000, 'client left');
   }
 }

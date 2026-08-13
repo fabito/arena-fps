@@ -5,6 +5,8 @@ mouse look, hitscan rifle, respawns and a live scoreboard.
 
 ![screenshot](shots/screenshot.png)
 
+![sniper scope](shots/weapons-scope.png)
+
 Built with **plain JavaScript modules and no build step**. Three.js is loaded
 straight from a CDN via an importmap, so every file in `src/` is the code that
 actually runs in the browser — no bundler, no transpiler, no source maps.
@@ -25,9 +27,16 @@ wifi.
 - **Movement** — WASD, sprint, jump with coyote time and input buffering,
   gravity, AABB collision, and a small step-up for stairs (no wall climbing)
 - **Mouse look** — Pointer Lock with raw (unaccelerated) input where available
-- **Weapon** — hitscan rifle, 480rpm, spread cone, recoil, 30-round magazine,
-  reload, tracers, impact decals, muzzle flash
-- **Damage model** — 22 per body shot, 2× headshots via a separate head mesh
+- **Six weapons** — rifle, SMG, shotgun, sniper, rocket launcher, grenades;
+  slots `1`–`6`, mouse wheel to cycle, `Q` for last used
+- **Range falloff** — per-weapon damage curves, so a shotgun is lethal up close
+  and useless far away
+- **Sniper scope** — right-click to zoom (FOV 85→20), 75× tighter spread, slower
+  aim and movement while scoped
+- **Projectiles** — rockets and bouncing grenades with fused detonation, splash
+  damage, knockback, self-damage and rocket jumping
+- **Damage model** — headshots via a separate head mesh, shotgun pellets
+  aggregated into one damage message per victim
 - **Netcode** — 20Hz snapshots, remote players interpolated 100ms in the past
 - **Match flow** — FFA scoring, kill feed, server-owned 3s respawn timer
 - **HUD** — health, ammo, scoreboard, hit markers, damage vignette
@@ -82,6 +91,59 @@ The fix has two parts, both in `player.js`:
    never grab you at ground level, because your feet were never above 2.5.
 
 If you write your own collision code, expect to rediscover this.
+
+### Weapons are a table, not code
+
+`WEAPONS` in `src/shared.js` is the single source of truth. The firing code has
+no per-weapon branches — `kind` selects hitscan or projectile, and everything
+else is numbers. Adding a seventh weapon means adding a table entry and a shape
+in `_buildViewModel`, nothing more.
+
+Several things derive from the table rather than being hardcoded, and this
+matters: the server's damage cap (`MAX_HIT_DAMAGE`) and fire-rate limiter
+(`MIN_SHOT_INTERVAL_MS`) are both computed from it. The old hardcoded values
+(44 damage, 480rpm) would have silently rejected every shotgun blast and every
+SMG burst as "cheating".
+
+Measured body damage by range:
+
+| | 3m | 8m | 15m | 25m | 40m |
+| --- | --- | --- | --- | --- | --- |
+| Rifle | 22 | 22 | 22 | 22 | 21 |
+| SMG | 14 | 14 | 14 | 11 | — |
+| Shotgun | 108 | 75 | 15 | 3 | 2 |
+| Sniper | 90 | 90 | 90 | 90 | 90 |
+
+The sniper has no falloff on purpose — that's what a sniper is for. Its balance
+lever is hipfire spread instead. Measured hit rate on a stationary target:
+
+| | 15m | 30m | 50m |
+| --- | --- | --- | --- |
+| Hipfire | 83% | 25% | 0% |
+| Scoped | 100% | 100% | 100% |
+
+### Projectiles, and who owns the truth
+
+Every client simulates every projectile, but only the **owner's** simulation
+counts. The owner detonates, computes splash damage, and reports it; everyone
+else runs a copy purely so there's something to see and hear, then discards it
+when the owner's `EXPLOSION` message arrives.
+
+That keeps projectiles consistent with the rest of the client-authoritative
+model. The visible cost is that two players can briefly see a rocket in slightly
+different places, which nobody notices at 40m/s.
+
+Two details that are easy to get wrong:
+
+- **Fast movers must substep.** A rocket at 40m/s covers 0.66m per 60fps frame,
+  which is wider than a thin wall — a single position update per frame tunnels
+  straight through it.
+- **Blasts respect line of sight.** Without a raycast from the explosion to each
+  target you can kill people through the floor, which feels broken the first
+  time it happens to you.
+
+Knockback is sent to victims and applied locally by them, because in a
+client-authoritative model you cannot move another client directly.
 
 ### Getting on top of things
 
@@ -206,6 +268,7 @@ CC0 sources that need no attribution: [Kenney](https://kenney.nl/assets),
 
 ## Ideas for next
 
+- Weapon pickups on the map instead of spawning with everything
 - A volume slider in the menu (the plumbing is there: `audio.setVolume`)
 - Reverb — a ConvolverNode with a synthesised impulse response would make the
   arena sound like a space instead of a void
@@ -237,6 +300,13 @@ asserting the resulting height: walls, crates, pillars and platform edges all
 block; stairs produce a clean 0 → 0.3 → 0.6 → 0.9 → 1.2 → 1.5 walk-up; jumping
 while stood on the platform, a crate and a 4m crate stack all return to the
 starting height; and strafing flush along a wall stays grounded.
+
+Weapons were verified against a stationary bot: per-weapon damage, pellet counts,
+the full range-falloff matrix above, headshot multipliers, scoped versus hipfire
+hit rates, semi-auto firing exactly once per click while full-auto matches its
+RPM, rocket flight speed and detonation, grenade arc/bounce/fuse timing (2427ms
+against a 2400ms fuse), splash damage with knockback, rocket jumping (46
+self-damage, 8.5m/s launch), and line-of-sight blocking through walls.
 
 There are no automated tests. That's the most obvious gap, and the collision
 checks above are the clearest candidate — they're just "put the player here, hold

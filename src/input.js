@@ -18,7 +18,12 @@ export class Input {
     /** Physical key state, keyed by KeyboardEvent.code (layout-independent). */
     this.keys = new Set();
     this.mouseDown = false;
+    /** Right mouse button — aim down sights / scope. */
+    this.rightDown = false;
     this.locked = false;
+
+    /** Accumulated wheel notches, drained once per frame. */
+    this.wheelDelta = 0;
 
     /** Accumulated mouse movement, drained once per frame by the player. */
     this.deltaX = 0;
@@ -56,16 +61,28 @@ export class Input {
     window.addEventListener('blur', () => {
       this.keys.clear();
       this.mouseDown = false;
+      this.rightDown = false;
     });
 
     // --- mouse buttons ---
     this.canvas.addEventListener('mousedown', (e) => {
       if (!this.locked) return;
       if (e.button === 0) this.mouseDown = true;
+      if (e.button === 2) this.rightDown = true;
     });
     window.addEventListener('mouseup', (e) => {
       if (e.button === 0) this.mouseDown = false;
+      if (e.button === 2) this.rightDown = false;
     });
+
+    // --- wheel: weapon switching ---
+    // passive:false because we must preventDefault to stop the page zooming.
+    window.addEventListener('wheel', (e) => {
+      if (!this.locked) return;
+      e.preventDefault();
+      // Normalise: trackpads emit many tiny deltas, wheels emit few large ones.
+      this.wheelDelta += Math.sign(e.deltaY);
+    }, { passive: false });
 
     // Right-click menu inside a shooter is never what you want.
     this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -85,6 +102,8 @@ export class Input {
       if (!this.locked) {
         this.keys.clear();
         this.mouseDown = false;
+        this.rightDown = false;
+        this.wheelDelta = 0;
         this.deltaX = this.deltaY = 0;
       }
       this._lockListeners.forEach((fn) => fn(this.locked));
@@ -144,12 +163,21 @@ export class Input {
   /**
    * Read and reset the mouse delta for this frame, already scaled to radians.
    * Call exactly once per frame.
+   *
+   * @param {number} [scale] multiplier, used to slow the aim while scoped
    */
-  consumeLook() {
-    const x = this.deltaX * this.sensitivity;
-    const y = this.deltaY * this.sensitivity;
+  consumeLook(scale = 1) {
+    const x = this.deltaX * this.sensitivity * scale;
+    const y = this.deltaY * this.sensitivity * scale;
     this.deltaX = this.deltaY = 0;
     return { x, y };
+  }
+
+  /** Read and reset accumulated wheel notches. */
+  consumeWheel() {
+    const d = this.wheelDelta;
+    this.wheelDelta = 0;
+    return d;
   }
 
   /** Movement intent in local space: x = strafe right, z = forward. */

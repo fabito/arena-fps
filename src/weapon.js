@@ -1,255 +1,413 @@
 // ---------------------------------------------------------------------------
 // weapon.js
 //
-// Hitscan rifle: fire rate, magazine, reload, recoil, and the raycast that
-// decides what you hit.
+// The player's loadout: six weapons, switching, per-weapon ammo, reloads,
+// scoping, and the firing logic for both hitscan and projectile weapons.
 //
-// "Hitscan" means the bullet has no travel time — we cast a ray from the camera
-// and whatever it touches first is hit, this frame. That's how most rifles in
-// most shooters work. Projectiles with travel time are a different (harder)
-// problem because they need their own network sync.
+// Everything here is driven by the WEAPONS table in shared.js. There are no
+// per-weapon branches in the firing code — only in `_buildViewModel`, where the
+// shapes genuinely differ. Adding a seventh weapon should mean adding a table
+// entry and nothing else.
+//
+// "Hitscan" means the bullet has no travel time: cast a ray, whatever it touches
+// first is hit, this frame. Projectile weapons hand off to projectiles.js.
 // ---------------------------------------------------------------------------
 
 import * as THREE from 'three';
-import { WEAPON } from './shared.js';
+import {
+  WEAPONS, WEAPON_ORDER, PROJECTILES, shotInterval, falloffMultiplier,
+} from './shared.js';
 
-const SHOT_INTERVAL_MS = 60_000 / WEAPON.roundsPerMinute;
-
-export class Weapon {
+export class Loadout {
   /**
    * @param {THREE.PerspectiveCamera} camera
-   * @param {THREE.Scene} scene
-   * @param {THREE.Mesh[]} worldMeshes  static geometry for bullet stops
+   * @param {THREE.Scene} scene world scene, for tracers and decals
+   * @param {THREE.Mesh[]} worldMeshes static geometry that stops bullets
    */
   constructor(camera, scene, worldMeshes) {
     this.camera = camera;
     this.scene = scene;
     this.worldMeshes = worldMeshes;
 
-    this.ammo = WEAPON.magazine;
+    /** @type {Record<string,{mag:number,reserve:number}>} */
+    this.ammo = {};
+    for (const id of WEAPON_ORDER) {
+      const def = WEAPONS[id];
+      this.ammo[id] = { mag: def.magazine, reserve: def.reserve };
+    }
+
+    this.currentId = WEAPON_ORDER[0];
+    this.previousId = WEAPON_ORDER[1];
+
     this.reloading = false;
     this.reloadEndsAt = 0;
-    this._lastShotAt = 0;
+    this.scoped = false;
+
+    // Switching runs in two halves: lower the old weapon, raise the new one.
+    this.switching = false;
+    this._switchEndsAt = 0;
+    this._switchSwapAt = 0;
+    this._pendingId = null;
+
+    this._lastShotAt = -Infinity;
+    this._triggerDown = false;
+    this._freshPress = false;
 
     this.raycaster = new THREE.Raycaster();
-    this.raycaster.far = WEAPON.range;
 
     this._tracers = [];
     this._impacts = [];
 
-    this._buildViewModel();
-  }
+    // --- view models ------------------------------------------------------
+    this.viewGroup = new THREE.Group();
+    /** @type {Record<string, THREE.Group>} */
+    this.viewModels = {};
+    for (const id of WEAPON_ORDER) {
+      const vm = this._buildViewModel(id);
+      vm.visible = id === this.currentId;
+      this.viewModels[id] = vm;
+      this.viewGroup.add(vm);
+    }
 
-  // -------------------------------------------------------------------------
-  // View model: the gun you see in first person.
-  //
-  // Parented to the camera, so it inherits look rotation for free. Rendered by
-  // a SECOND camera with a narrow FOV in main.js — that's the standard trick
-  // that stops your own weapon from clipping through walls.
-  // -------------------------------------------------------------------------
-  _buildViewModel() {
-    this.viewModel = new THREE.Group();
-
-    // Keep metalness low. A metallic PBR material reflects its environment, and
-    // with no environment map to reflect there is nothing to see — the mesh
-    // renders almost black no matter how many lights you add. Either ship an
-    // env map (see PMREMGenerator) or stay mostly dielectric, as here.
-    const metal = new THREE.MeshStandardMaterial({ color: 0x7c8794, roughness: 0.5, metalness: 0.25 });
-    const grip = new THREE.MeshStandardMaterial({ color: 0x41474f, roughness: 0.85, metalness: 0.08 });
-
-    const receiver = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.1, 0.42), metal);
-    receiver.position.set(0, 0, -0.2);
-    this.viewModel.add(receiver);
-
-    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.017, 0.017, 0.34, 10), metal);
-    barrel.rotation.x = Math.PI / 2;
-    barrel.position.set(0, 0.012, -0.55);
-    this.viewModel.add(barrel);
-
-    const mag = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.17, 0.09), grip);
-    mag.position.set(0, -0.12, -0.16);
-    this.viewModel.add(mag);
-
-    const stock = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.085, 0.22), grip);
-    stock.position.set(0, -0.015, 0.1);
-    this.viewModel.add(stock);
-
-    const sight = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.045, 0.02), grip);
-    sight.position.set(0, 0.075, -0.34);
-    this.viewModel.add(sight);
-
-    // Muzzle flash light + sprite, both off until a shot fires.
-    this.muzzleLight = new THREE.PointLight(0xffcc66, 0, 5, 2);
-    this.muzzleLight.position.set(0, 0.012, -0.74);
-    this.viewModel.add(this.muzzleLight);
-
-    this.muzzleFlash = new THREE.Sprite(new THREE.SpriteMaterial({
-      color: 0xffd88a, transparent: true, opacity: 0,
-      blending: THREE.AdditiveBlending, depthWrite: false,
-    }));
-    this.muzzleFlash.position.set(0, 0.012, -0.76);
-    this.muzzleFlash.scale.setScalar(0.15);
-    this.viewModel.add(this.muzzleFlash);
-
-    // Resting pose, lower-right of the screen.
-    //
-    // The number that matters is the distance from the camera to the NEAREST
-    // point of the model, not the model's size. This mesh is ~0.9 deep, so at
-    // z=-1.0 its back end sits ~0.7 from the eye; combined with the 45deg view
-    // FOV that puts it at roughly 40% of screen height, which is the normal
-    // range for an FPS view model. Park it any closer and perspective blows it
-    // up into a wall of grey no matter how small you scale it.
-    this._restPosition = new THREE.Vector3(0.26, -0.2, -1.0);
-    this.viewModel.position.copy(this._restPosition);
-    this.viewModel.scale.setScalar(0.7);
-
-    // Animation state, all decayed back to zero every frame.
-    this._kick = 0;      // backward push along +Z
-    this._climb = 0;     // muzzle rise
+    // Animation state, all decayed toward zero every frame.
+    this._kick = 0;
+    this._climb = 0;
     this._swayX = 0;
     this._swayY = 0;
     this._reloadTilt = 0;
+    this._lowered = 0; // 0 = up, 1 = fully out of frame
   }
 
-  get canFire() {
-    return !this.reloading && this.ammo > 0;
+  // -------------------------------------------------------------------------
+  // Queries
+  // -------------------------------------------------------------------------
+
+  /** @returns {object} the active WEAPONS entry */
+  get def() { return WEAPONS[this.currentId]; }
+  get mag() { return this.ammo[this.currentId].mag; }
+  get reserve() { return this.ammo[this.currentId].reserve; }
+  get isEmpty() { return this.mag === 0; }
+  get canScope() { return !!this.def.scope; }
+  get busy() { return this.switching || this.reloading; }
+
+  /** True if this weapon has nothing left anywhere. */
+  get isDry() { return this.mag === 0 && this.reserve === 0; }
+
+  /** Current spread in radians, accounting for the scope. */
+  get spread() {
+    const def = this.def;
+    if (this.scoped && def.scope) return def.scope.spread;
+    return def.spread ?? 0;
   }
 
-  get isEmpty() {
-    return this.ammo === 0;
-  }
+  // -------------------------------------------------------------------------
+  // Switching
+  // -------------------------------------------------------------------------
 
-  /**
-   * Attempt to fire.
-   * @param {import('./player.js').Player} player
-   * @param {import('./remote.js').RemotePlayer[]} remotes
-   * @returns {null | {from:THREE.Vector3, to:THREE.Vector3, hitPlayer:{id:number,headshot:boolean,damage:number}|null}}
-   */
-  tryFire(player, remotes, now = performance.now()) {
-    if (this.reloading) return null;
-    if (this.ammo <= 0) return null;
-    if (now - this._lastShotAt < SHOT_INTERVAL_MS) return null;
+  /** @returns {boolean} whether a switch actually started */
+  switchTo(id, now = performance.now()) {
+    if (!WEAPONS[id] || id === this.currentId || this.switching) return false;
 
-    this._lastShotAt = now;
-    this.ammo--;
+    this.previousId = this.currentId;
+    this._pendingId = id;
+    this.switching = true;
+    this.reloading = false; // switching cancels a reload, as it should
+    this.setScoped(false);
 
-    // --- build the ray ------------------------------------------------------
-    const origin = this.camera.position.clone();
-    const direction = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion);
-
-    // Spread: nudge the direction inside a small random cone. Without this,
-    // full-auto is a laser beam and there's no reason to burst-fire.
-    if (WEAPON.spread > 0) {
-      const angle = Math.random() * Math.PI * 2;
-      // sqrt gives a uniform disc; without it shots cluster at the centre.
-      const radius = Math.sqrt(Math.random()) * WEAPON.spread;
-      const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion);
-      const up = new THREE.Vector3(0, 1, 0).applyQuaternion(this.camera.quaternion);
-      direction
-        .addScaledVector(right, Math.cos(angle) * radius)
-        .addScaledVector(up, Math.sin(angle) * radius)
-        .normalize();
-    }
-
-    this.raycaster.set(origin, direction);
-
-    // --- collect candidate targets -----------------------------------------
-    const playerMeshes = [];
-    for (const r of remotes) playerMeshes.push(...r.hitTargets());
-
-    const hits = this.raycaster.intersectObjects([...playerMeshes, ...this.worldMeshes], false);
-
-    let endPoint = origin.clone().addScaledVector(direction, WEAPON.range);
-    let hitPlayer = null;
-    let impactNormal = null;
-
-    if (hits.length > 0) {
-      // intersectObjects returns hits sorted by distance, so [0] is the first
-      // thing the bullet meets — this is what makes walls block shots.
-      const hit = hits[0];
-      endPoint = hit.point.clone();
-      impactNormal = hit.face?.normal ?? null;
-
-      const targetId = hit.object.userData.playerId;
-      if (targetId !== undefined) {
-        const headshot = hit.object.userData.hitZone === 'head';
-        hitPlayer = {
-          id: targetId,
-          headshot,
-          damage: Math.round(WEAPON.damage * (headshot ? WEAPON.headshotMultiplier : 1)),
-        };
-      }
-    }
-
-    // --- feedback -----------------------------------------------------------
-    this._spawnTracer(origin, endPoint, direction);
-    if (!hitPlayer && impactNormal) this._spawnImpact(endPoint, impactNormal);
-
-    this._kick = 0.055;
-    this._climb = 0.05;
-    this.muzzleLight.intensity = 6;
-    this.muzzleFlash.material.opacity = 0.9;
-    this.muzzleFlash.material.rotation = Math.random() * Math.PI;
-    this.muzzleFlash.scale.setScalar(0.26 + Math.random() * 0.1);
-
-    player.addRecoil(
-      WEAPON.recoilKick,
-      (Math.random() - 0.5) * WEAPON.recoilKick * 0.7,
-    );
-
-    return { from: origin, to: endPoint, hitPlayer };
-  }
-
-  startReload(now = performance.now()) {
-    if (this.reloading || this.ammo === WEAPON.magazine) return false;
-    this.reloading = true;
-    this.reloadEndsAt = now + WEAPON.reloadMs;
+    // Lower for 45% of the time, swap at the bottom, raise for the rest.
+    const ms = WEAPONS[id].switchMs ?? 350;
+    this._switchSwapAt = now + ms * 0.45;
+    this._switchEndsAt = now + ms;
     return true;
   }
 
-  update(dt, player, now = performance.now()) {
-    // --- reload completion --------------------------------------------------
-    if (this.reloading && now >= this.reloadEndsAt) {
-      this.reloading = false;
-      this.ammo = WEAPON.magazine;
+  selectSlot(slot, now) {
+    const id = WEAPON_ORDER.find((k) => WEAPONS[k].slot === slot);
+    return id ? this.switchTo(id, now) : false;
+  }
+
+  /** Mouse wheel. Skips nothing — empty weapons are still selectable. */
+  cycle(direction, now) {
+    const i = WEAPON_ORDER.indexOf(this.currentId);
+    const n = WEAPON_ORDER.length;
+    const next = WEAPON_ORDER[(i + (direction > 0 ? 1 : -1) + n) % n];
+    return this.switchTo(next, now);
+  }
+
+  selectLast(now) {
+    return this.switchTo(this.previousId, now);
+  }
+
+  // -------------------------------------------------------------------------
+  // Scope
+  // -------------------------------------------------------------------------
+
+  /** @returns {boolean} whether the scope state changed */
+  setScoped(want) {
+    const can = want && this.canScope && !this.switching && !this.reloading;
+    const next = !!can;
+    if (next === this.scoped) return false;
+    this.scoped = next;
+    return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // Trigger
+  // -------------------------------------------------------------------------
+
+  /**
+   * Semi-automatic weapons need to know about the *edge*, not the held state,
+   * or the shotgun and sniper would fire as fast as their RPM allows while you
+   * hold the button.
+   */
+  setTrigger(down) {
+    if (down && !this._triggerDown) this._freshPress = true;
+    this._triggerDown = down;
+  }
+
+  // -------------------------------------------------------------------------
+  // Firing
+  // -------------------------------------------------------------------------
+
+  /**
+   * @param {import('./player.js').Player} player
+   * @param {import('./remote.js').RemotePlayer[]} remotes
+   * @returns {null | object} a shot descriptor, see the two branches below
+   */
+  tryFire(player, remotes, now = performance.now()) {
+    const def = this.def;
+
+    if (this.switching || this.reloading) { this._freshPress = false; return null; }
+    if (this.mag <= 0) { this._freshPress = false; return null; }
+    if (now - this._lastShotAt < shotInterval(def)) return null;
+
+    // Semi-auto requires a fresh click; full-auto fires while held.
+    if (!def.automatic) {
+      if (!this._freshPress) return null;
+      this._freshPress = false;
     }
 
-    // --- view model animation ----------------------------------------------
+    this._lastShotAt = now;
+    this.ammo[this.currentId].mag--;
+
+    this._kick = def.kind === 'projectile' ? 0.1 : 0.045 + def.recoilKick;
+    this._climb = 0.035 + def.recoilKick;
+    player.addRecoil(def.recoilKick, (Math.random() - 0.5) * def.recoilKick * 0.7);
+
+    return def.kind === 'projectile'
+      ? this._fireProjectile(def)
+      : this._fireHitscan(def, remotes);
+  }
+
+  /**
+   * Projectile weapons don't resolve anything here — they just describe the
+   * object to spawn. projectiles.js owns everything after that.
+   */
+  _fireProjectile(def) {
+    const pdef = PROJECTILES[def.projectile];
+    const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion);
+
+    // Spawn slightly ahead of the eye so the projectile isn't born inside our
+    // own collision volume (which would detonate a rocket in your face).
+    const origin = this.camera.position.clone().addScaledVector(forward, 0.6);
+    const velocity = forward.clone().multiplyScalar(pdef.speed);
+
+    // Grenades get an upward lift so a level throw arcs instead of drilling
+    // straight into the floor.
+    if (pdef.throwLift) velocity.y += pdef.throwLift;
+
+    this._flash(def);
+
+    return {
+      kind: 'projectile',
+      weaponId: def.id,
+      type: def.projectile,
+      origin,
+      velocity,
+    };
+  }
+
+  _fireHitscan(def, remotes) {
+    const origin = this.camera.position.clone();
+    const baseDir = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion);
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion);
+    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(this.camera.quaternion);
+
+    const playerMeshes = [];
+    for (const r of remotes) playerMeshes.push(...r.hitTargets());
+    const targets = [...playerMeshes, ...this.worldMeshes];
+
+    this.raycaster.far = def.range;
+
+    const tos = [];
+    const impacts = [];
+    /** @type {Map<number,{id:number,damage:number,headshot:boolean}>} */
+    const perTarget = new Map();
+
+    const spread = this.spread;
+
+    for (let i = 0; i < def.pellets; i++) {
+      const dir = baseDir.clone();
+      if (spread > 0) {
+        const angle = Math.random() * Math.PI * 2;
+        // sqrt gives a uniform disc; without it pellets bunch at the centre.
+        const radius = Math.sqrt(Math.random()) * spread;
+        dir.addScaledVector(right, Math.cos(angle) * radius)
+          .addScaledVector(up, Math.sin(angle) * radius)
+          .normalize();
+      }
+
+      this.raycaster.set(origin, dir);
+      const hits = this.raycaster.intersectObjects(targets, false);
+
+      let end = origin.clone().addScaledVector(dir, def.range);
+      if (hits.length > 0) {
+        // Sorted by distance, so [0] is the first thing the pellet meets. This
+        // is what makes walls block shots.
+        const hit = hits[0];
+        end = hit.point.clone();
+
+        const targetId = hit.object.userData.playerId;
+        if (targetId !== undefined) {
+          const headshot = hit.object.userData.hitZone === 'head';
+          const mult = falloffMultiplier(def, hit.distance);
+          const dmg = def.damage * (headshot ? def.headshotMultiplier : 1) * mult;
+
+          // Aggregate per victim: one shotgun blast should be ONE damage
+          // message, not nine.
+          const prev = perTarget.get(targetId);
+          if (prev) {
+            prev.damage += dmg;
+            prev.headshot = prev.headshot || headshot;
+          } else {
+            perTarget.set(targetId, { id: targetId, damage: dmg, headshot });
+          }
+        } else if (hit.face) {
+          impacts.push({ point: end.clone(), normal: hit.face.normal.clone() });
+        }
+      }
+      tos.push(end);
+      this._spawnTracer(origin, end, dir, def);
+    }
+
+    for (const h of perTarget.values()) h.damage = Math.max(1, Math.round(h.damage));
+
+    this._flash(def);
+
+    return {
+      kind: 'hitscan',
+      weaponId: def.id,
+      from: origin,
+      tos,
+      hits: [...perTarget.values()],
+      impacts,
+    };
+  }
+
+  _flash(def) {
+    const scale = def.kind === 'projectile' ? 1.6 : (def.sound?.level ?? 1);
+    const vm = this.viewModels[this.currentId];
+    if (vm.userData.muzzleLight) vm.userData.muzzleLight.intensity = 6 * scale;
+    if (vm.userData.muzzleFlash) {
+      const m = vm.userData.muzzleFlash;
+      m.material.opacity = 0.9;
+      m.material.rotation = Math.random() * Math.PI;
+      m.scale.setScalar((0.24 + Math.random() * 0.1) * scale);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Reloading
+  // -------------------------------------------------------------------------
+
+  startReload(now = performance.now()) {
+    if (this.reloading || this.switching) return false;
+    const a = this.ammo[this.currentId];
+    if (a.mag >= this.def.magazine) return false;
+    if (a.reserve <= 0) return false;
+
+    this.reloading = true;
+    this.setScoped(false);
+    this.reloadEndsAt = now + this.def.reloadMs;
+    return true;
+  }
+
+  _finishReload() {
+    const a = this.ammo[this.currentId];
+    const need = this.def.magazine - a.mag;
+    const take = Math.min(need, a.reserve);
+    a.mag += take;
+    a.reserve -= take;
+    this.reloading = false;
+  }
+
+  // -------------------------------------------------------------------------
+  // Per-frame
+  // -------------------------------------------------------------------------
+
+  update(dt, player, now = performance.now()) {
+    // --- switching --------------------------------------------------------
+    if (this.switching) {
+      if (this._pendingId && now >= this._switchSwapAt) {
+        this.viewModels[this.currentId].visible = false;
+        this.currentId = this._pendingId;
+        this.viewModels[this.currentId].visible = true;
+        this._pendingId = null;
+      }
+      if (now >= this._switchEndsAt) this.switching = false;
+    }
+
+    // --- reload completion ------------------------------------------------
+    if (this.reloading && now >= this.reloadEndsAt) this._finishReload();
+
+    // --- animation --------------------------------------------------------
     const decay = Math.exp(-14 * dt);
     this._kick *= decay;
     this._climb *= decay;
-    this.muzzleLight.intensity *= Math.exp(-30 * dt);
-    this.muzzleFlash.material.opacity *= Math.exp(-34 * dt);
 
-    // Sway: the gun lags behind the camera when you turn. Purely cosmetic, and
-    // one of the biggest contributors to a weapon feeling like it has weight.
-    const look = { x: player.recoilYaw, y: player.recoilPitch };
+    const vm = this.viewModels[this.currentId];
+    if (vm.userData.muzzleLight) vm.userData.muzzleLight.intensity *= Math.exp(-30 * dt);
+    if (vm.userData.muzzleFlash) {
+      vm.userData.muzzleFlash.material.opacity *= Math.exp(-34 * dt);
+    }
+
+    // Sway lags the camera, which is most of what gives a weapon weight.
     const speed = Math.hypot(player.velocity.x, player.velocity.z);
-    const targetSwayX = THREE.MathUtils.clamp(-look.x * 1.4, -0.05, 0.05);
-    const targetSwayY = THREE.MathUtils.clamp(look.y * 1.4, -0.05, 0.05);
+    const targetSwayX = THREE.MathUtils.clamp(-player.recoilYaw * 1.4, -0.05, 0.05);
+    const targetSwayY = THREE.MathUtils.clamp(player.recoilPitch * 1.4, -0.05, 0.05);
     const swayBlend = 1 - Math.exp(-10 * dt);
     this._swayX += (targetSwayX - this._swayX) * swayBlend;
     this._swayY += (targetSwayY - this._swayY) * swayBlend;
 
-    // Reload animation: dip the weapon out of view and tilt it.
     const targetTilt = this.reloading ? 1 : 0;
     this._reloadTilt += (targetTilt - this._reloadTilt) * (1 - Math.exp(-11 * dt));
 
-    // Walk bob, in sync-ish with the player's own bob.
+    // Lower the weapon out of frame mid-switch, and hide it entirely when
+    // scoped (the scope overlay replaces it).
+    let targetLower = 0;
+    if (this.switching) {
+      const half = (this._switchEndsAt - this._switchSwapAt) || 1;
+      targetLower = now < this._switchSwapAt
+        ? 1 - Math.max(0, (this._switchSwapAt - now) / half)
+        : Math.max(0, (this._switchEndsAt - now) / half);
+      targetLower = THREE.MathUtils.clamp(targetLower, 0, 1);
+    }
+    this._lowered += (targetLower - this._lowered) * (1 - Math.exp(-22 * dt));
+
     const bobT = now * 0.006;
     const bobScale = player.onGround ? Math.min(speed / 7.2, 1) : 0;
     const bobX = Math.cos(bobT) * 0.012 * bobScale;
     const bobY = Math.abs(Math.sin(bobT)) * 0.01 * bobScale;
 
-    this.viewModel.position.set(
-      this._restPosition.x + this._swayX + bobX,
-      this._restPosition.y + this._swayY - bobY - this._reloadTilt * 0.14,
-      this._restPosition.z + this._kick,
+    const rest = vm.userData.rest;
+    this.viewGroup.visible = !this.scoped;
+    this.viewGroup.position.set(
+      rest.x + this._swayX + bobX,
+      rest.y + this._swayY - bobY - this._reloadTilt * 0.14 - this._lowered * 0.55,
+      rest.z + this._kick,
     );
-    // Yaw the weapon slightly inward so it reads as held, not floating
-    // parallel to the view axis.
-    this.viewModel.rotation.set(
-      this._climb * 3 + this._reloadTilt * 0.5,
+    this.viewGroup.rotation.set(
+      this._climb * 3 + this._reloadTilt * 0.5 + this._lowered * 0.8,
       -0.08 + this._swayX * 2,
       this._reloadTilt * 0.35,
     );
@@ -258,36 +416,57 @@ export class Weapon {
     this._updateImpacts(dt);
   }
 
+  resetForSpawn() {
+    for (const id of WEAPON_ORDER) {
+      const def = WEAPONS[id];
+      this.ammo[id] = { mag: def.magazine, reserve: def.reserve };
+    }
+    this.viewModels[this.currentId].visible = false;
+    this.currentId = WEAPON_ORDER[0];
+    this.previousId = WEAPON_ORDER[1];
+    this.viewModels[this.currentId].visible = true;
+    this.reloading = false;
+    this.switching = false;
+    this._pendingId = null;
+    this.scoped = false;
+    this._kick = this._climb = 0;
+    this._lastShotAt = -Infinity;
+    this._freshPress = false;
+  }
+
   // -------------------------------------------------------------------------
-  // Tracers: a stretched additive line marking the bullet path, alive ~60ms.
-  // Without any visual, hitscan weapons feel like nothing is leaving the gun.
+  // Tracers and decals
   // -------------------------------------------------------------------------
-  _spawnTracer(from, to, direction) {
+
+  _spawnTracer(from, to, direction, def) {
     const length = from.distanceTo(to);
     if (length < 0.5) return;
 
-    const geometry = new THREE.CylinderGeometry(0.012, 0.012, length, 5, 1, true);
+    const thickness = def?.id === 'sniper' ? 0.02 : def?.pellets > 1 ? 0.008 : 0.012;
+    const geometry = new THREE.CylinderGeometry(thickness, thickness, length, 5, 1, true);
     const material = new THREE.MeshBasicMaterial({
       color: 0xffe6a0, transparent: true, opacity: 0.75,
       blending: THREE.AdditiveBlending, depthWrite: false,
     });
     const mesh = new THREE.Mesh(geometry, material);
-
-    // Cylinders are built along +Y, so aim it at the target and shift to the
-    // midpoint.
+    // Cylinders are built along +Y: aim it, then shift to the midpoint.
     mesh.position.copy(from).addScaledVector(direction, length / 2);
     mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction);
 
     this.scene.add(mesh);
-    this._tracers.push({ mesh, life: 0.06, maxLife: 0.06 });
+    const life = def?.id === 'sniper' ? 0.11 : 0.06;
+    this._tracers.push({ mesh, life, maxLife: life });
   }
 
-  /** Public: draw a tracer for someone ELSE's shot, from a network message. */
-  spawnRemoteTracer(fromArr, toArr) {
+  /** Draw tracers for someone else's shot, from a network message. */
+  spawnRemoteTracer(fromArr, tosArr, weaponId) {
+    const def = WEAPONS[weaponId];
     const from = new THREE.Vector3(...fromArr);
-    const to = new THREE.Vector3(...toArr);
-    const direction = to.clone().sub(from).normalize();
-    this._spawnTracer(from, to, direction);
+    for (const toArr of tosArr) {
+      const to = new THREE.Vector3(...toArr);
+      const dir = to.clone().sub(from).normalize();
+      this._spawnTracer(from, to, dir, def);
+    }
   }
 
   _updateTracers(dt) {
@@ -305,10 +484,7 @@ export class Weapon {
     }
   }
 
-  // -------------------------------------------------------------------------
-  // Impact decals: a small disc on the surface you shot, fading out.
-  // -------------------------------------------------------------------------
-  _spawnImpact(point, normal) {
+  spawnImpact(point, normal) {
     const geometry = new THREE.CircleGeometry(0.06, 8);
     const material = new THREE.MeshBasicMaterial({
       color: 0x1a1410, transparent: true, opacity: 0.85,
@@ -320,8 +496,8 @@ export class Weapon {
     this.scene.add(mesh);
     this._impacts.push({ mesh, life: 4, maxLife: 4 });
 
-    // Hard cap so a long match doesn't accumulate thousands of decals.
-    if (this._impacts.length > 60) {
+    // Hard cap: a long match shouldn't accumulate thousands of decals.
+    if (this._impacts.length > 80) {
       const oldest = this._impacts.shift();
       this.scene.remove(oldest.mesh);
       oldest.mesh.geometry.dispose();
@@ -344,9 +520,114 @@ export class Weapon {
     }
   }
 
-  resetForSpawn() {
-    this.ammo = WEAPON.magazine;
-    this.reloading = false;
-    this._kick = this._climb = 0;
+  // -------------------------------------------------------------------------
+  // View models
+  //
+  // Distances matter more than sizes here: the model's nearest face must sit
+  // far enough from the camera that perspective doesn't blow it up. See the
+  // comment on `rest` positions below.
+  // -------------------------------------------------------------------------
+
+  _buildViewModel(id) {
+    const g = new THREE.Group();
+    const metal = new THREE.MeshStandardMaterial({ color: 0x7c8794, roughness: 0.5, metalness: 0.25 });
+    const dark = new THREE.MeshStandardMaterial({ color: 0x41474f, roughness: 0.85, metalness: 0.08 });
+    const wood = new THREE.MeshStandardMaterial({ color: 0x6d5137, roughness: 0.8, metalness: 0.05 });
+
+    const add = (geo, mat, x, y, z, rx = 0) => {
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(x, y, z);
+      m.rotation.x = rx;
+      g.add(m);
+      return m;
+    };
+    const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
+    const cyl = (r, len, seg = 10) => new THREE.CylinderGeometry(r, r, len, seg);
+
+    let muzzleZ = -0.74;
+
+    switch (id) {
+      case 'rifle':
+        add(box(0.09, 0.1, 0.42), metal, 0, 0, -0.2);
+        add(cyl(0.017, 0.34), metal, 0, 0.012, -0.55, Math.PI / 2);
+        add(box(0.06, 0.17, 0.09), dark, 0, -0.12, -0.16);
+        add(box(0.055, 0.085, 0.22), dark, 0, -0.015, 0.1);
+        add(box(0.02, 0.045, 0.02), dark, 0, 0.075, -0.34);
+        break;
+
+      case 'smg':
+        add(box(0.085, 0.11, 0.3), metal, 0, 0, -0.16);
+        add(cyl(0.015, 0.16), metal, 0, 0.01, -0.38, Math.PI / 2);
+        add(box(0.05, 0.2, 0.075), dark, 0, -0.14, -0.1);
+        add(box(0.05, 0.07, 0.14), dark, 0, -0.01, 0.08);
+        muzzleZ = -0.5;
+        break;
+
+      case 'shotgun':
+        add(box(0.1, 0.11, 0.34), metal, 0, 0, -0.18);
+        add(cyl(0.026, 0.46), metal, 0, 0.014, -0.6, Math.PI / 2);
+        // pump
+        add(box(0.075, 0.075, 0.14), wood, 0, -0.035, -0.46);
+        add(box(0.06, 0.1, 0.24), wood, 0, -0.02, 0.11);
+        muzzleZ = -0.86;
+        break;
+
+      case 'sniper':
+        add(box(0.08, 0.1, 0.5), metal, 0, 0, -0.24);
+        add(cyl(0.016, 0.62), metal, 0, 0.01, -0.8, Math.PI / 2);
+        // scope body + rings
+        add(cyl(0.032, 0.28, 12), dark, 0, 0.085, -0.34, Math.PI / 2);
+        add(cyl(0.042, 0.03, 12), dark, 0, 0.085, -0.22, Math.PI / 2);
+        add(box(0.06, 0.11, 0.26), wood, 0, -0.02, 0.14);
+        add(box(0.05, 0.16, 0.08), dark, 0, -0.11, -0.14);
+        muzzleZ = -1.12;
+        break;
+
+      case 'rocket':
+        add(cyl(0.075, 0.9, 12), dark, 0, 0.01, -0.36, Math.PI / 2);
+        add(cyl(0.095, 0.1, 12), metal, 0, 0.01, 0.06, Math.PI / 2);
+        add(box(0.05, 0.14, 0.1), dark, 0, -0.1, -0.16);
+        add(box(0.03, 0.06, 0.12), metal, 0.06, 0.08, -0.3);
+        muzzleZ = -0.84;
+        break;
+
+      case 'grenade':
+        add(new THREE.IcosahedronGeometry(0.075, 0), new THREE.MeshStandardMaterial({
+          color: 0x3f4a35, roughness: 0.75, metalness: 0.2,
+        }), 0.02, -0.02, -0.1);
+        add(cyl(0.012, 0.05, 6), metal, 0.02, 0.05, -0.1);
+        muzzleZ = -0.2;
+        break;
+    }
+
+    // Muzzle flash light + sprite, tucked into userData so update() can find
+    // them without knowing which weapon is active.
+    const muzzleLight = new THREE.PointLight(0xffcc66, 0, 5, 2);
+    muzzleLight.position.set(0, 0.012, muzzleZ);
+    g.add(muzzleLight);
+
+    const muzzleFlash = new THREE.Sprite(new THREE.SpriteMaterial({
+      color: 0xffd88a, transparent: true, opacity: 0,
+      blending: THREE.AdditiveBlending, depthWrite: false,
+    }));
+    muzzleFlash.position.set(0, 0.012, muzzleZ - 0.02);
+    muzzleFlash.scale.setScalar(0.28);
+    g.add(muzzleFlash);
+
+    g.userData.muzzleLight = muzzleLight;
+    g.userData.muzzleFlash = muzzleFlash;
+
+    // Rest pose. What matters is the distance from the camera to the model's
+    // NEAREST face, not the model's size: park it too close and perspective
+    // turns it into a wall of grey however small you scale it. Longer weapons
+    // therefore sit further back.
+    const rest = id === 'sniper' || id === 'rocket'
+      ? new THREE.Vector3(0.22, -0.2, -0.85)
+      : id === 'grenade'
+        ? new THREE.Vector3(0.26, -0.24, -0.6)
+        : new THREE.Vector3(0.26, -0.2, -1.0);
+    g.userData.rest = rest;
+    g.scale.setScalar(0.7);
+    return g;
   }
 }

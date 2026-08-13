@@ -106,6 +106,18 @@
   #ammo-count { font-size: 40px; font-weight: 700; line-height: .9; }
   #ammo-count.empty { color: var(--danger); }
   #ammo-name { font-size: 11px; letter-spacing: .18em; opacity: .55; margin-top: 4px; }
+
+  /* weapon slot list, above the ammo readout */
+  #slots {
+    position: absolute; right: 26px; bottom: 116px;
+    display: flex; flex-direction: column; align-items: flex-end; gap: 3px;
+    font-size: 11px; letter-spacing: .1em;
+  }
+  .slot { display: flex; gap: 8px; align-items: baseline; opacity: .35; }
+  .slot .k { opacity: .6; font-size: 10px; }
+  .slot.active { opacity: 1; color: var(--accent); }
+  .slot.dry { color: var(--danger); opacity: .45; }
+  .slot .amt { font-size: 10px; opacity: .6; min-width: 42px; text-align: right; }
   #reloading {
     font-size: 12px; letter-spacing: .12em; color: var(--accent);
     margin-top: 6px; visibility: hidden;
@@ -155,6 +167,48 @@
   @keyframes kfIn { from { opacity: 0; transform: translateX(14px); } }
 
   /* ---------------- full-screen overlays ---------------- */
+  /* ---------------- sniper scope ---------------- */
+  /* Two radial layers: a hard black surround with a clear circle, plus thin
+     crosshair lines. Cheaper and sharper than any texture. */
+  #scope {
+    position: absolute; inset: 0; display: none;
+    /* Below the readouts: tunnel vision shouldn't hide your health and ammo. */
+    z-index: 1;
+  }
+  #scope.show { display: block; }
+
+  /* Readouts sit above the scope overlay. */
+  #netinfo, #scores, #killfeed, #vitals, #ammo, #slots { z-index: 2; }
+  #scope .lens {
+    position: absolute; inset: 0;
+    background: radial-gradient(circle at 50% 50%,
+      rgba(0,0,0,0) 0,
+      rgba(0,0,0,0) calc(min(42vh, 42vw) - 1px),
+      rgba(0,0,0,.55) calc(min(42vh, 42vw)),
+      rgba(0,0,0,.96) calc(min(42vh, 42vw) + 8px),
+      rgba(0,0,0,.99) 100%);
+  }
+  #scope .ring {
+    position: absolute; left: 50%; top: 50%;
+    width: calc(min(84vh, 84vw)); height: calc(min(84vh, 84vw));
+    transform: translate(-50%, -50%);
+    border: 1px solid rgba(255,255,255,.18); border-radius: 50%;
+  }
+  #scope .h, #scope .v {
+    position: absolute; background: rgba(10,12,14,.85);
+  }
+  #scope .h { left: 0; right: 0; top: 50%; height: 1px; }
+  #scope .v { top: 0; bottom: 0; left: 50%; width: 1px; }
+  #scope .mil {
+    position: absolute; left: 50%; width: 9px; height: 1px;
+    background: rgba(10,12,14,.8); transform: translateX(-50%);
+  }
+  #scope .center {
+    position: absolute; left: 50%; top: 50%;
+    width: 3px; height: 3px; margin: -1.5px 0 0 -1.5px;
+    background: var(--danger); border-radius: 50%;
+  }
+
   #damage-flash {
     position: absolute; inset: 0; opacity: 0;
     background: radial-gradient(ellipse at center,
@@ -255,10 +309,23 @@
     </div>
   </div>
 
+  <div id="slots"></div>
+
   <div id="ammo">
-    <div id="ammo-count">30<span style="opacity:.4;font-size:22px">/30</span></div>
+    <div id="ammo-count">30<span style="opacity:.4;font-size:22px">/150</span></div>
     <div id="ammo-name">RIFLE</div>
     <div id="reloading">RELOADING</div>
+  </div>
+
+  <div id="scope">
+    <div class="lens"></div>
+    <div class="ring"></div>
+    <div class="h"></div>
+    <div class="v"></div>
+    <div class="mil" style="top:calc(50% + 40px)"></div>
+    <div class="mil" style="top:calc(50% + 80px)"></div>
+    <div class="mil" style="top:calc(50% + 120px)"></div>
+    <div class="center"></div>
   </div>
 
   <div id="damage-flash"></div>
@@ -298,6 +365,10 @@
       <div><kbd>Click</kbd></div><div>fire (hold for auto)</div>
       <div><kbd>Space</kbd></div><div>jump</div>
       <div><kbd>Shift</kbd></div><div>sprint</div>
+      <div><kbd>Right click</kbd></div><div>scope (sniper only)</div>
+      <div><kbd>1</kbd>…<kbd>6</kbd></div><div>select weapon</div>
+      <div><kbd>Wheel</kbd></div><div>cycle weapons</div>
+      <div><kbd>Q</kbd></div><div>last weapon</div>
       <div><kbd>R</kbd></div><div>reload</div>
       <div><kbd>M</kbd></div><div>mute sound</div>
       <div><kbd>Esc</kbd></div><div>release mouse</div>

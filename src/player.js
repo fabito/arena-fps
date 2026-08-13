@@ -75,6 +75,14 @@ export class Player {
     this._bobPhase = 0;
     this._bobAmount = 0;
 
+    /**
+     * External multipliers, driven by the scope. Kept as plain fields rather
+     * than the player reaching into the weapon, so movement code stays unaware
+     * that scoping exists.
+     */
+    this.lookScale = 1;
+    this.moveScale = 1;
+
     this._coyoteTimer = 0; // grace period for jumping just after leaving ground
     this._jumpBuffer = 0;  // grace period for pressing jump just before landing
 
@@ -102,6 +110,22 @@ export class Player {
     this.recoilYaw += yaw;
   }
 
+  /**
+   * Explosion knockback. Added to velocity rather than assigned, so a blast
+   * while already moving compounds — that's what makes rocket jumping work.
+   *
+   * @param {number[]} push [x,y,z] impulse in m/s
+   */
+  applyPush(push) {
+    if (!push) return;
+    this.velocity.x += push[0];
+    this.velocity.y += push[1];
+    this.velocity.z += push[2];
+    // Any upward shove must leave the ground, or the next frame's ground check
+    // would immediately cancel it.
+    if (push[1] > 0.5) this.onGround = false;
+  }
+
   /** @returns {THREE.Vector3} world-space eye position (camera position). */
   get eyePosition() {
     return this.camera.position;
@@ -119,7 +143,7 @@ export class Player {
   // Looking
   // -------------------------------------------------------------------------
   _look(dt) {
-    const look = this.input.consumeLook();
+    const look = this.input.consumeLook(this.lookScale);
     this.yaw -= look.x;
     this.pitch -= look.y;
 
@@ -145,7 +169,9 @@ export class Player {
     const wasOnGround = this.onGround;
 
     const axis = this.input.moveAxis();
-    const speed = PLAYER.walkSpeed * (this.input.sprinting ? PLAYER.sprintMultiplier : 1);
+    const speed = PLAYER.walkSpeed
+      * (this.input.sprinting ? PLAYER.sprintMultiplier : 1)
+      * this.moveScale;
 
     // Build the horizontal basis from yaw only. Yaw 0 faces -Z in three.js.
     const sin = Math.sin(this.yaw);

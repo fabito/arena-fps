@@ -9,7 +9,7 @@
 // and none of it costs you WebGL draw calls.
 // ---------------------------------------------------------------------------
 
-import { PLAYER, WEAPON } from './shared.js';
+import { PLAYER, WEAPONS, WEAPON_ORDER } from './shared.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -29,15 +29,65 @@ export class Hud {
       deathBy: $('death-by'),
       respawnTimer: $('respawn-timer'),
       ammoName: $('ammo-name'),
+      slots: $('slots'),
+      scope: $('scope'),
     };
-
-    this.el.ammoName.textContent = WEAPON.name.toUpperCase();
 
     this._hitmarkerTimer = null;
     this._flashTimer = null;
     this._lastHealth = PLAYER.maxHealth;
-    this._lastAmmo = -1;
+    this._lastAmmoKey = '';
+    this._lastSlotKey = '';
     this._lastReloading = null;
+    this._lastScoped = null;
+
+    this._buildSlots();
+  }
+
+  // -------------------------------------------------------------------------
+  // Weapons
+  // -------------------------------------------------------------------------
+
+  /** One row per weapon, built once; only classes and counts change later. */
+  _buildSlots() {
+    this.el.slots.innerHTML = WEAPON_ORDER.map((id) => {
+      const def = WEAPONS[id];
+      return `<div class="slot" data-id="${id}">
+        <span class="k">${def.slot}</span>
+        <span class="nm">${def.name}</span>
+        <span class="amt"></span>
+      </div>`;
+    }).join('');
+    this._slotEls = new Map(
+      [...this.el.slots.querySelectorAll('.slot')].map((el) => [el.dataset.id, el]),
+    );
+  }
+
+  /**
+   * @param {string} currentId
+   * @param {Record<string,{mag:number,reserve:number}>} ammo
+   */
+  setSlots(currentId, ammo) {
+    // Cheap change detection: rebuilding this every frame would thrash layout.
+    const key = currentId + '|' + WEAPON_ORDER.map((id) => `${ammo[id].mag},${ammo[id].reserve}`).join(';');
+    if (key === this._lastSlotKey) return;
+    this._lastSlotKey = key;
+
+    for (const id of WEAPON_ORDER) {
+      const el = this._slotEls.get(id);
+      const a = ammo[id];
+      el.classList.toggle('active', id === currentId);
+      el.classList.toggle('dry', a.mag === 0 && a.reserve === 0);
+      el.querySelector('.amt').textContent = `${a.mag}/${a.reserve}`;
+    }
+  }
+
+  setScoped(scoped) {
+    if (scoped === this._lastScoped) return;
+    this._lastScoped = scoped;
+    this.el.scope.classList.toggle('show', scoped);
+    // The normal crosshair would sit on top of the scope reticle.
+    document.getElementById('crosshair').style.opacity = scoped ? '0' : '0.9';
   }
 
   // -------------------------------------------------------------------------
@@ -54,12 +104,20 @@ export class Hud {
       pct > 60 ? 'var(--accent)' : pct > 25 ? '#ffd60a' : 'var(--danger)';
   }
 
-  setAmmo(ammo, reloading) {
-    if (ammo !== this._lastAmmo) {
-      this._lastAmmo = ammo;
+  /**
+   * @param {string} weaponId
+   * @param {number} mag rounds in the magazine
+   * @param {number} reserve rounds in reserve
+   * @param {boolean} reloading
+   */
+  setAmmo(weaponId, mag, reserve, reloading) {
+    const key = `${weaponId}:${mag}:${reserve}`;
+    if (key !== this._lastAmmoKey) {
+      this._lastAmmoKey = key;
       this.el.ammoCount.innerHTML =
-        `${ammo}<span style="opacity:.4;font-size:22px">/${WEAPON.magazine}</span>`;
-      this.el.ammoCount.classList.toggle('empty', ammo === 0);
+        `${mag}<span style="opacity:.4;font-size:22px">/${reserve}</span>`;
+      this.el.ammoCount.classList.toggle('empty', mag === 0);
+      this.el.ammoName.textContent = WEAPONS[weaponId].name;
     }
     if (reloading !== this._lastReloading) {
       this._lastReloading = reloading;

@@ -19,9 +19,26 @@
 // ---------------------------------------------------------------------------
 
 import * as THREE from 'three';
-import { PLAYER, INTERP_DELAY_MS, FLAG } from './shared.js';
+import { PLAYER, INTERP_DELAY_MS, FLAG, WEAPON_ORDER, WEAPONS } from './shared.js';
+
+/**
+ * Rough silhouette per weapon: [length, thickness]. Enough for you to tell at a
+ * glance whether the player across the arena is holding a sniper or a shotgun,
+ * which is real tactical information.
+ */
+const GUN_SHAPE = {
+  rifle:   [0.72, 0.09],
+  smg:     [0.46, 0.085],
+  shotgun: [0.8, 0.11],
+  sniper:  [1.15, 0.075],
+  rocket:  [1.0, 0.15],
+  grenade: [0.16, 0.14],
+};
 
 const MAX_BUFFER = 20; // ~1s of history at 20Hz; plenty
+
+/** Reference for keeping sprite sizes constant as the camera FOV changes. */
+const BASE_FOV_TAN = Math.tan(THREE.MathUtils.degToRad(85) / 2);
 
 export class RemotePlayer {
   /**
@@ -91,17 +108,21 @@ export class RemotePlayer {
     visor.position.set(0, 0.17, -0.16);
     this.yawPivot.add(visor);
 
-    // held weapon
-    const gun = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.13, 0.72), darkMat);
-    gun.position.set(0.24, -0.16, -0.34);
+    // Held weapon. One box, rescaled per weapon rather than six meshes — at the
+    // distances you see other players, silhouette is all that reads.
+    const gun = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), darkMat);
     gun.castShadow = true;
     this.yawPivot.add(gun);
     this.gun = gun;
+    this.weaponSlot = -1; // sized below, once the muzzle light exists too
 
     // muzzle flash, toggled by the FIRING flag
     this.muzzle = new THREE.PointLight(0xffcc66, 0, 6, 2);
     this.muzzle.position.set(0.24, -0.16, -0.75);
     this.yawPivot.add(this.muzzle);
+
+    // Now that both gun and muzzle exist, size them for the default weapon.
+    this.setWeaponSlot(1);
 
     this.nameplate = makeNameplate(this.name, this.color);
     this.nameplate.position.y = PLAYER.height + 0.42;
@@ -114,8 +135,20 @@ export class RemotePlayer {
       t: receivedAt,
       x: row[1], y: row[2], z: row[3],
       yaw: row[4], pitch: row[5], flags: row[6],
+      weapon: row[7] ?? 1,
     });
     if (this.buffer.length > MAX_BUFFER) this.buffer.shift();
+  }
+
+  /** @param {number} slot 1-based weapon slot from the snapshot */
+  setWeaponSlot(slot) {
+    if (slot === this.weaponSlot) return;
+    this.weaponSlot = slot;
+    const id = WEAPON_ORDER.find((k) => WEAPONS[k].slot === slot) ?? 'rifle';
+    const [len, thick] = GUN_SHAPE[id] ?? GUN_SHAPE.rifle;
+    this.gun.scale.set(thick, thick * 1.4, len);
+    this.gun.position.set(0.24, -0.16, -len / 2 - 0.02);
+    if (this.muzzle) this.muzzle.position.set(0.24, -0.16, -len - 0.05);
   }
 
   /** Jump straight to a position with no interpolation (spawn / teleport). */
@@ -155,6 +188,7 @@ export class RemotePlayer {
         yaw: lerpAngle(older.yaw, newer.yaw, alpha),
         pitch: lerp(older.pitch, newer.pitch, alpha),
         flags: newer.flags,
+        weapon: newer.weapon,
       };
     } else {
       // Not enough history yet (just joined), or we've run dry because their
@@ -166,6 +200,7 @@ export class RemotePlayer {
     this.group.position.set(state.x, state.y, state.z);
     this.yawPivot.rotation.y = state.yaw;
     this.gun.rotation.x = THREE.MathUtils.clamp(state.pitch, -1.2, 1.2);
+    this.setWeaponSlot(state.weapon);
 
     const isDead = !!(state.flags & FLAG.DEAD);
     if (isDead !== this.dead) {
@@ -185,9 +220,16 @@ export class RemotePlayer {
   updateNameplate(camera) {
     const dist = this.group.position.distanceTo(camera.position);
     this.nameplate.material.opacity = THREE.MathUtils.clamp(1.6 - dist / 45, 0.15, 1);
+
     // Keep apparent size roughly constant with distance, but clamp so far-away
     // plates don't become unreadably tiny or absurdly huge up close.
-    const scale = THREE.MathUtils.clamp(dist * 0.055, 0.5, 2.2);
+    let scale = THREE.MathUtils.clamp(dist * 0.055, 0.5, 2.2);
+
+    // ...and correct for zoom. Sprites are sized in WORLD units, so narrowing
+    // the FOV magnifies them along with everything else. Without this a
+    // nameplate fills half the sniper scope.
+    scale *= Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) / BASE_FOV_TAN;
+
     this.nameplate.scale.set(scale * 1.9, scale * 0.5, 1);
   }
 

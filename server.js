@@ -25,8 +25,8 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 
 import {
-  MSG, PLAYER, COLORS, TICK_MS, TICK_HZ, RESPAWN_MS,
-  PROTOCOL_VERSION, randomSpawn,
+  MSG, COLORS, TICK_MS, TICK_HZ, RESPAWN_MS, PROTOCOL_VERSION, randomSpawn,
+  MAX_HIT_DAMAGE, MIN_SHOT_INTERVAL_MS, MAX_WEAPON_RANGE,
 } from './src/shared.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -170,20 +170,18 @@ function validateHit(shooter, target, amount) {
   if (shooter.id === target.id) return 0;
   if (shooter.dead || target.dead) return 0;
 
-  const maxDamage = 22 * 2; // WEAPON.damage * headshotMultiplier
+  // Derived from the weapons table, not hardcoded. The worst honest case is
+  // every shotgun pellet landing as a headshot, or a point-blank rocket.
   if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) return 0;
-  const capped = Math.min(amount, maxDamage);
+  const capped = Math.min(amount, MAX_HIT_DAMAGE);
 
   const dx = shooter.pos[0] - target.pos[0];
   const dy = shooter.pos[1] - target.pos[1];
   const dz = shooter.pos[2] - target.pos[2];
-  if (Math.hypot(dx, dy, dz) > 200 * 1.2) return 0; // WEAPON.range + slack
+  if (Math.hypot(dx, dy, dz) > MAX_WEAPON_RANGE * 1.2) return 0;
 
   return capped;
 }
-
-/** Crude fire-rate limiter: 480rpm = 125ms between shots, minus jitter slack. */
-const MIN_SHOT_INTERVAL_MS = (60_000 / 480) * 0.7;
 
 // ---------------------------------------------------------------------------
 // Connection lifecycle
@@ -207,6 +205,7 @@ wss.on('connection', (ws, req) => {
     ready: false,
     lastSeen: Date.now(),
     lastShotAt: 0,
+    weapon: 1,
   };
   clients.set(id, client);
   console.log(`[ws] #${id} connected from ${req.socket.remoteAddress} (${clients.size} online)`);
@@ -248,23 +247,35 @@ wss.on('connection', (ws, req) => {
         break;
       }
 
+      // Keepalive. `lastSeen` was already refreshed above; nothing else to do.
+      case MSG.PING:
+        break;
+
       case MSG.STATE: {
         if (!client.ready) return;
         if (isVec3(msg.p)) client.pos = msg.p;
         if (typeof msg.y === 'number' && Number.isFinite(msg.y)) client.yaw = msg.y;
         if (typeof msg.pt === 'number' && Number.isFinite(msg.pt)) client.pitch = msg.pt;
         if (typeof msg.f === 'number') client.flags = msg.f | 0;
+        if (typeof msg.w === 'number') client.weapon = msg.w | 0;
         break;
       }
 
       case MSG.SHOOT: {
         if (!client.ready || client.dead) return;
-        if (!isVec3(msg.from) || !isVec3(msg.to)) return;
+        if (!isVec3(msg.from) || !Array.isArray(msg.tos) || msg.tos.length === 0) return;
+        // A shotgun sends 9 endpoints; anything beyond that is malformed.
+        if (msg.tos.length > 16 || !msg.tos.every(isVec3)) return;
+
         const now = Date.now();
         if (now - client.lastShotAt < MIN_SHOT_INTERVAL_MS) return;
         client.lastShotAt = now;
-        // Purely cosmetic: everyone else draws a tracer.
-        broadcast(MSG.TRACER, { from: msg.from, to: msg.to, by: client.id }, id);
+
+        // Purely cosmetic: everyone else draws tracers and plays the report.
+        broadcast(MSG.TRACER, {
+          from: msg.from, tos: msg.tos, by: client.id,
+          w: typeof msg.w === 'string' ? msg.w.slice(0, 16) : 'rifle',
+        }, id);
         break;
       }
 
@@ -278,7 +289,35 @@ wss.on('connection', (ws, req) => {
           by: client.id,
           amount,
           headshot: !!msg.headshot,
+          // Explosion knockback. The victim applies it locally; we can't move
+          // another client from here in a client-authoritative model.
+          push: isVec3(msg.push) ? msg.push : undefined,
         });
+        break;
+      }
+
+      // --- projectiles -----------------------------------------------------
+      // Pure relay. The owner simulates and detonates; everyone else renders a
+      // copy for visuals and discards it when EXPLOSION arrives.
+      case MSG.PROJECTILE: {
+        if (!client.ready || client.dead) return;
+        if (!isVec3(msg.o) || !isVec3(msg.v)) return;
+        if (typeof msg.pid !== 'string' || msg.pid.length > 32) return;
+        if (typeof msg.type !== 'string' || msg.type.length > 16) return;
+        broadcast(MSG.PROJECTILE, {
+          pid: msg.pid, type: msg.type, o: msg.o, v: msg.v, by: client.id,
+        }, id);
+        break;
+      }
+
+      case MSG.EXPLOSION: {
+        if (!client.ready) return;
+        if (!isVec3(msg.p)) return;
+        if (typeof msg.pid !== 'string' || msg.pid.length > 32) return;
+        broadcast(MSG.EXPLOSION, {
+          pid: msg.pid, p: msg.p, by: client.id,
+          type: typeof msg.type === 'string' ? msg.type.slice(0, 16) : 'rocket',
+        }, id);
         break;
       }
 
@@ -338,6 +377,7 @@ setInterval(() => {
     round(c.pos[0]), round(c.pos[1]), round(c.pos[2]),
     round(c.yaw, 3), round(c.pitch, 3),
     c.flags,
+    c.weapon ?? 1,
   ]);
 
   broadcast(MSG.SNAPSHOT, { t: Date.now(), players });

@@ -249,18 +249,23 @@ export class Audio {
   // -------------------------------------------------------------------------
 
   /**
+   * @param {object|null} voice a WEAPONS entry's `sound` block; defaults to the
+   *   rifle-ish profile. Shape: { level, body, thump:[from,to], dur, crack }
    * @param {number[]|null} position world position, or null for your own gun
    * @param {number} distance metres from the listener (for travel delay)
    */
-  shoot(position = null, distance = 0) {
+  shoot(voice = null, position = null, distance = 0) {
     if (!this.ctx) return;
+    const v = {
+      level: 1, body: 780, thump: [190, 55], dur: 0.085, crack: 0.34, ...(voice || {}),
+    };
     const out = this._dest(position);
 
     // Sound travels. Across a 60m arena that's up to ~175ms, and hearing a
     // distant shot land late is a surprisingly strong cue for "far away".
     const at = this.ctx.currentTime + (position ? distance / SPEED_OF_SOUND : 0);
-    const own = !position;
-    const level = own ? 1 : 1.6; // panners attenuate, so pre-boost remote shots
+    // Panners attenuate, so pre-boost remote shots to compensate.
+    const level = (position ? 1.6 : 1) * v.level;
 
     // Note the gains below look wildly inconsistent with each other. They are
     // tuned by measured output level, not by intent: a bandpass with a low Q
@@ -268,16 +273,78 @@ export class Audio {
     // of it, so the same `gain` produces very different loudness per filter.
 
     // Crack: the supersonic transient. Mostly high frequency, very short.
-    this._noise({ at, dur: 0.028, type: 'highpass', freq: 2600, gain: 0.34 * level, out });
-    // Body: the bulk of the report.
+    this._noise({ at, dur: 0.028, type: 'highpass', freq: 2600, gain: v.crack * level, out });
+    // Body: the bulk of the report. Weapon character mostly lives here.
     this._noise({
-      at, dur: 0.085, type: 'bandpass',
-      freq: 750 + Math.random() * 250, q: 0.7, gain: 2.6 * level, out,
+      at, dur: v.dur, type: 'bandpass',
+      freq: v.body * (0.9 + Math.random() * 0.2), q: 0.7, gain: 2.6 * level, out,
     });
     // Thump: low sweep that gives it weight.
-    this._tone({ at, dur: 0.11, type: 'sine', from: 190, to: 55, gain: 0.42 * level, out });
+    this._tone({
+      at, dur: v.dur * 1.3, type: 'sine',
+      from: v.thump[0], to: v.thump[1], gain: 0.42 * level, out,
+    });
     // Tail: crude room reflection so it isn't bone dry.
     this._noise({ at: at + 0.025, dur: 0.3, type: 'lowpass', freq: 1100, gain: 0.5 * level, out });
+  }
+
+  /**
+   * Explosion: a long low-frequency swell rather than a loud click. The low
+   * sweep is what sells size — a bright transient just sounds like a bigger gun.
+   */
+  explosion(position = null, distance = 0) {
+    if (!this.ctx) return;
+    const out = this._dest(position);
+    const at = this.ctx.currentTime + (position ? distance / SPEED_OF_SOUND : 0);
+    const level = position ? 1.6 : 1;
+
+    // Initial crack.
+    this._noise({ at, dur: 0.05, type: 'highpass', freq: 1800, gain: 0.5 * level, out });
+    // Body: broad, loud, medium length.
+    this._noise({ at, dur: 0.4, type: 'lowpass', freq: 700, gain: 2.2 * level, out });
+    // Sub: the part you feel more than hear.
+    this._tone({ at, dur: 0.55, type: 'sine', from: 120, to: 28, gain: 0.75 * level, out });
+    this._tone({ at, dur: 0.35, type: 'sawtooth', from: 90, to: 34, gain: 0.22 * level, out });
+    // Debris tail.
+    this._noise({ at: at + 0.05, dur: 0.7, type: 'lowpass', freq: 1500, gain: 0.5 * level, out });
+  }
+
+  /** Grenade striking a surface. */
+  bounce(position = null, distance = 0) {
+    if (!this.ctx) return;
+    const out = this._dest(position);
+    const at = this.ctx.currentTime + (position ? distance / SPEED_OF_SOUND : 0);
+    const level = position ? 1.6 : 1;
+    this._noise({ at, dur: 0.05, type: 'bandpass', freq: 1500 * (0.8 + Math.random() * 0.4), q: 2, gain: 1.1 * level, out });
+    this._tone({ at, dur: 0.06, type: 'triangle', from: 340, to: 190, gain: 0.14 * level, out });
+  }
+
+  /** Weapon swap: a soft mechanical shuffle, deliberately understated. */
+  weaponSwitch() {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    const out = this.master;
+    this._noise({ at: t, dur: 0.05, type: 'bandpass', freq: 1100, q: 1.6, gain: 0.3, out });
+    this._noise({ at: t + 0.09, dur: 0.06, type: 'bandpass', freq: 1700, q: 2, gain: 0.24, out });
+  }
+
+  /** Scope in / out. A short filtered click, pitched up for in, down for out. */
+  scope(inward = true) {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    const out = this.master;
+    this._tone({
+      at: t, dur: 0.09, type: 'sine',
+      from: inward ? 380 : 520, to: inward ? 520 : 340, gain: 0.1, out,
+    });
+    this._noise({ at: t, dur: 0.04, type: 'bandpass', freq: 2200, q: 3, gain: 0.5, out });
+  }
+
+  /** Fired an empty weapon that has no reserve left either. */
+  emptyClick() {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    this._noise({ at: t, dur: 0.03, type: 'bandpass', freq: 2800, q: 4, gain: 1.4, out: this.master });
   }
 
   /** Three mechanical clicks spread across the reload duration. */

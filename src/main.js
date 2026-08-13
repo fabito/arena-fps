@@ -16,11 +16,12 @@
 
 import * as THREE from 'three';
 
-import { MSG, FLAG, WEAPON, RESPAWN_MS } from './shared.js';
+import { MSG, FLAG, WEAPONS, WEAPON_ORDER, RESPAWN_MS } from './shared.js';
 import { createWorld } from './world.js';
 import { Input } from './input.js';
 import { Player } from './player.js';
-import { Weapon } from './weapon.js';
+import { Loadout } from './weapon.js';
+import { ProjectileSystem } from './projectiles.js';
 import { RemotePlayer } from './remote.js';
 import { Net } from './net.js';
 import { Hud } from './hud.js';
@@ -52,7 +53,8 @@ renderer.autoClear = false;
 
 const { scene, colliders, hitMeshes } = createWorld();
 
-const camera = new THREE.PerspectiveCamera(85, innerWidth / innerHeight, 0.08, 400);
+const BASE_FOV = 85;
+const camera = new THREE.PerspectiveCamera(BASE_FOV, innerWidth / innerHeight, 0.08, 400);
 
 // --- second pass for the first-person weapon --------------------------------
 // The weapon lives in its own scene with its own camera. This is why your gun
@@ -79,12 +81,13 @@ viewScene.add(viewRim);
 
 const input = new Input(canvas);
 const player = new Player(camera, input, colliders);
-const weapon = new Weapon(camera, scene, hitMeshes);
+const weapon = new Loadout(camera, scene, hitMeshes);
+const projectiles = new ProjectileSystem(scene, colliders, hitMeshes);
 const hud = new Hud();
 const net = new Net();
 const audio = new Audio();
 
-viewScene.add(weapon.viewModel);
+viewScene.add(weapon.viewGroup);
 
 /** @type {Map<number, RemotePlayer>} */
 const remotes = new Map();
@@ -102,6 +105,9 @@ const state = {
   netBase: 'connecting\u2026',
   lastFootstepAt: 0,
   lastDryFireAt: 0,
+  lastEmptyClickAt: 0,
+  /** Smoothly animated FOV, so scoping isn't an instant snap. */
+  fov: BASE_FOV,
 };
 
 /** Set the persistent net readout, remembering it so we can flash over it. */
@@ -231,13 +237,38 @@ net.on(MSG.SNAPSHOT, (msg) => {
 });
 
 net.on(MSG.TRACER, (msg) => {
-  weapon.spawnRemoteTracer(msg.from, msg.to);
+  weapon.spawnRemoteTracer(msg.from, msg.tos ?? [], msg.w);
 
-  // Positional gunshot, delayed by how long the sound takes to reach us.
+  // Positional gunshot, delayed by how long the sound takes to reach us, and
+  // voiced by whichever weapon actually fired.
   const dx = msg.from[0] - camera.position.x;
   const dy = msg.from[1] - camera.position.y;
   const dz = msg.from[2] - camera.position.z;
-  audio.shoot(msg.from, Math.hypot(dx, dy, dz));
+  audio.shoot(WEAPONS[msg.w]?.sound, msg.from, Math.hypot(dx, dy, dz));
+});
+
+// --- projectiles ----------------------------------------------------------
+// Someone else fired a rocket or threw a grenade. We simulate a local copy for
+// visuals and sound only; their client owns the detonation.
+net.on(MSG.PROJECTILE, (msg) => {
+  if (msg.by === state.myId) return;
+  projectiles.spawn({
+    pid: msg.pid, type: msg.type,
+    origin: msg.o, velocity: msg.v,
+    owner: msg.by, mine: false,
+  });
+});
+
+net.on(MSG.EXPLOSION, (msg) => {
+  if (msg.by === state.myId) return;
+  // Discard our predicted copy and show the blast where the owner says it was.
+  projectiles.detonateRemote(msg.pid, msg.p, msg.type);
+  const d = Math.hypot(
+    msg.p[0] - camera.position.x,
+    msg.p[1] - camera.position.y,
+    msg.p[2] - camera.position.z,
+  );
+  audio.explosion(msg.p, d);
 });
 
 net.on(MSG.DAMAGED, (msg) => {
@@ -247,6 +278,8 @@ net.on(MSG.DAMAGED, (msg) => {
   hud.setHealth(player.health);
   hud.showDamage();
   audio.damaged();
+  // Explosion knockback: the shooter computed it, we apply it to ourselves.
+  player.applyPush(msg.push);
 
   if (fatal) {
     audio.death();
@@ -279,6 +312,7 @@ net.on(MSG.SPAWNED, (msg) => {
   if (msg.id === state.myId) {
     player.respawn(msg.pos, msg.yaw);
     weapon.resetForSpawn();
+    projectiles.clearMine(state.myId);
     hud.setHealth(player.health);
     hud.hideDeath();
     state.killerId = null;
@@ -332,12 +366,24 @@ function addRemote(info) {
 
 input.onPress('KeyR', () => {
   if (player.dead) return;
-  if (weapon.startReload()) audio.reload(WEAPON.reloadMs);
+  if (weapon.startReload()) audio.reload(weapon.def.reloadMs);
 });
 
 input.onPress('KeyM', () => {
   const muted = audio.toggleMute();
   flashNetInfo(muted ? 'sound off' : 'sound on');
+});
+
+// --- weapon selection -----------------------------------------------------
+for (const id of WEAPON_ORDER) {
+  const slot = WEAPONS[id].slot;
+  input.onPress(`Digit${slot}`, () => {
+    if (!player.dead && weapon.switchTo(id)) audio.weaponSwitch();
+  });
+}
+
+input.onPress('KeyQ', () => {
+  if (!player.dead && weapon.selectLast()) audio.weaponSwitch();
 });
 
 // ---------------------------------------------------------------------------
@@ -366,40 +412,92 @@ function frame() {
     hud.setRespawnCountdown(Math.max(0, remaining));
   }
 
+  // --- weapon switching by wheel ------------------------------------------
+  if (input.locked && !player.dead) {
+    const wheel = input.consumeWheel();
+    if (wheel !== 0 && weapon.cycle(wheel, now)) audio.weaponSwitch();
+  }
+
+  // --- scope --------------------------------------------------------------
+  // Only the sniper has a scope; setScoped() refuses on everything else.
+  const wantScope = input.locked && !player.dead && input.rightDown;
+  if (weapon.setScoped(wantScope)) audio.scope(weapon.scoped);
+
+  const scopeDef = weapon.def.scope;
+  const targetFov = weapon.scoped && scopeDef ? scopeDef.fov : BASE_FOV;
+  // Lerp the FOV rather than snapping: an instant jump is disorienting.
+  state.fov += (targetFov - state.fov) * (1 - Math.exp(-16 * dt));
+  if (Math.abs(camera.fov - state.fov) > 0.01) {
+    camera.fov = state.fov;
+    camera.updateProjectionMatrix();
+  }
+  // Scale aim sensitivity with the zoom, or scoped aiming is unusable.
+  player.lookScale = weapon.scoped && scopeDef ? scopeDef.sensitivity : 1;
+  player.moveScale = weapon.scoped && scopeDef ? scopeDef.moveMultiplier : 1;
+
   // --- firing --------------------------------------------------------------
   if (input.locked && !player.dead) {
+    weapon.setTrigger(input.mouseDown);
+
     if (input.mouseDown) {
       const shot = weapon.tryFire(player, [...remotes.values()], now);
-      if (shot) {
-        state.lastFiredAt = now;
-        net.shoot(shot.from, shot.to);
-        audio.shoot(); // 2D, unattenuated: it's our own gun
 
-        if (shot.hitPlayer) {
-          // Client-authoritative: we tell the server we hit them, and it
-          // relays the damage. See validateHit() in server.js.
-          net.reportHit(shot.hitPlayer.id, shot.hitPlayer.damage, shot.hitPlayer.headshot);
-          hud.showHitmarker(shot.hitPlayer.headshot);
-          audio.hitConfirm(shot.hitPlayer.headshot);
-        } else {
-          // Bullet hit geometry: play the impact from where it landed, so you
-          // can hear roughly where your misses are going.
-          const dist = shot.from.distanceTo(shot.to);
-          if (dist < 60) audio.impact(shot.to.toArray(), dist);
+      if (shot && shot.kind === 'hitscan') {
+        state.lastFiredAt = now;
+        net.shoot(shot.from, shot.tos, shot.weaponId);
+        audio.shoot(WEAPONS[shot.weaponId].sound); // 2D: it's our own gun
+
+        for (const hit of shot.hits) {
+          // Client-authoritative: we tell the server we hit them and it relays
+          // the damage. See validateHit() in server.js.
+          net.reportHit(hit.id, hit.damage, hit.headshot);
         }
+        if (shot.hits.length > 0) {
+          const head = shot.hits.some((h) => h.headshot);
+          hud.showHitmarker(head);
+          audio.hitConfirm(head);
+        }
+
+        // Impact sounds and decals for pellets that hit geometry. Cap them, or
+        // one shotgun blast fires nine near-identical sounds at once.
+        for (let i = 0; i < Math.min(shot.impacts.length, 3); i++) {
+          const imp = shot.impacts[i];
+          weapon.spawnImpact(imp.point, imp.normal);
+          const dist = shot.from.distanceTo(imp.point);
+          if (i === 0 && dist < 60) audio.impact(imp.point.toArray(), dist);
+        }
+      } else if (shot && shot.kind === 'projectile') {
+        state.lastFiredAt = now;
+        const pid = ProjectileSystem.makeId(state.myId);
+        projectiles.spawn({
+          pid, type: shot.type,
+          origin: shot.origin, velocity: shot.velocity,
+          owner: state.myId, mine: true,
+        });
+        net.send(MSG.PROJECTILE, {
+          pid, type: shot.type,
+          o: shot.origin.toArray().map(r2),
+          v: shot.velocity.toArray().map(r2),
+        });
+        audio.shoot(WEAPONS[shot.weaponId].sound);
+      } else if (weapon.isDry && !weapon.busy && now - state.lastEmptyClickAt > 350) {
+        // Nothing left anywhere: a dead click, not silence.
+        state.lastEmptyClickAt = now;
+        audio.emptyClick();
       } else if (weapon.reloading && now - state.lastDryFireAt > 400) {
-        // Clicking mid-reload gives a dry mechanical click rather than silence.
         state.lastDryFireAt = now;
         audio.dryFire();
       }
     }
+  } else {
+    weapon.setTrigger(false);
   }
 
   // Auto-reload lives OUTSIDE the pointer-lock check on purpose: if you empty
   // the magazine and then tab away, the reload should still finish rather than
   // leaving you holding an empty rifle when you come back.
-  if (!player.dead && weapon.isEmpty && !weapon.reloading) {
-    if (weapon.startReload(now)) audio.reload(WEAPON.reloadMs);
+  if (!player.dead && weapon.isEmpty && !weapon.busy) {
+    if (weapon.startReload(now)) audio.reload(weapon.def.reloadMs);
   }
 
   // --- simulate ------------------------------------------------------------
@@ -427,6 +525,40 @@ function frame() {
     }
   }
 
+  // --- projectiles ---------------------------------------------------------
+  projectiles.update(dt, [...remotes.values()], player, state.myId, (boom) => {
+    // Only fires for projectiles WE own. Report the blast so others can render
+    // it, then push the damage through the normal hit path.
+    net.send(MSG.EXPLOSION, {
+      pid: boom.pid, type: boom.type, p: boom.at.toArray().map(r2),
+    });
+
+    for (const v of boom.victims) {
+      net.reportHit(v.id, v.damage, false, v.push);
+    }
+    if (boom.victims.length > 0) {
+      hud.showHitmarker(false);
+      audio.hitConfirm(false);
+    }
+
+    // Self-damage and self-knockback, applied directly: we are authoritative
+    // over our own health.
+    if (boom.self) {
+      player.applyPush(boom.self.push);
+      const fatal = player.applyDamage(boom.self.damage);
+      hud.setHealth(player.health);
+      hud.showDamage();
+      if (fatal) {
+        state.deathAt = performance.now();
+        state.killerId = state.myId;
+        net.reportDeath(state.myId, false);
+        hud.showDeath(null, false);
+        audio.death();
+        input.releaseLock();
+      }
+    }
+  }, audio);
+
   // Positional audio needs to know where the ears are and which way they face.
   audio.updateListener(camera);
 
@@ -441,9 +573,12 @@ function frame() {
   if (player.onGround) flags |= FLAG.GROUNDED;
   // Keep FIRING set for ~80ms so a 20Hz snapshot can't miss the muzzle flash.
   if (now - state.lastFiredAt < 80) flags |= FLAG.FIRING;
-  net.sendState(player, flags, now);
+  if (weapon.scoped) flags |= FLAG.SCOPED;
+  net.sendState(player, flags, now, weapon.def.slot);
 
-  hud.setAmmo(weapon.ammo, weapon.reloading);
+  hud.setAmmo(weapon.currentId, weapon.mag, weapon.reserve, weapon.reloading);
+  hud.setSlots(weapon.currentId, weapon.ammo);
+  hud.setScoped(weapon.scoped);
 
   render();
 }
@@ -467,6 +602,7 @@ addEventListener('resize', () => {
   const h = innerHeight;
   renderer.setSize(w, h);
   camera.aspect = w / h;
+  camera.fov = state.fov; // keep the scoped FOV across a resize
   camera.updateProjectionMatrix();
   viewCamera.aspect = w / h;
   viewCamera.updateProjectionMatrix();
@@ -482,4 +618,8 @@ canvas.addEventListener('webglcontextlost', (e) => {
 requestAnimationFrame(frame);
 
 // Expose for poking around in devtools. Remove before you ship anything real.
-Object.assign(globalThis, { THREE, scene, player, weapon, net, remotes, roster, state, audio, hud });
+const r2 = (n) => Math.round(n * 100) / 100;
+
+Object.assign(globalThis, {
+  THREE, scene, player, weapon, net, remotes, roster, state, audio, hud, projectiles,
+});
