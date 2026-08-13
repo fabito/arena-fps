@@ -1,0 +1,264 @@
+// ---------------------------------------------------------------------------
+// remote.js
+//
+// Everyone who isn't you: their avatar mesh, nameplate, and — the interesting
+// part — snapshot interpolation.
+//
+// Why interpolate at all?
+//   The server sends 20 snapshots/sec. You render at 60-144fps. If you snapped
+//   avatars to the newest snapshot they'd move in visible 50ms steps.
+//
+// How this works:
+//   Every snapshot goes into a small buffer tagged with its arrival time. We
+//   render the world INTERP_DELAY_MS in the past, which means there are almost
+//   always two snapshots bracketing "now minus delay", so we can lerp between
+//   two real observed positions instead of guessing at a future one.
+//   The cost is a fixed ~100ms of visual latency on other players. That's the
+//   standard trade, and it's why hit registration feels different from
+//   single-player.
+// ---------------------------------------------------------------------------
+
+import * as THREE from 'three';
+import { PLAYER, INTERP_DELAY_MS, FLAG } from './shared.js';
+
+const MAX_BUFFER = 20; // ~1s of history at 20Hz; plenty
+
+export class RemotePlayer {
+  /**
+   * @param {{id:number,name:string,color:string}} info
+   * @param {THREE.Scene} scene
+   */
+  constructor(info, scene) {
+    this.id = info.id;
+    this.name = info.name;
+    this.color = new THREE.Color(info.color);
+    this.scene = scene;
+
+    this.dead = false;
+    /** @type {{t:number,x:number,y:number,z:number,yaw:number,pitch:number,flags:number}[]} */
+    this.buffer = [];
+
+    this.group = new THREE.Group();
+    this._buildAvatar();
+    scene.add(this.group);
+  }
+
+  // -------------------------------------------------------------------------
+  // Avatar
+  //
+  // Primitives for now. To swap in a .glb, replace the body of this method with
+  // a clone of a preloaded model and keep `this.hitBody` / `this.hitHead` as
+  // invisible collision proxies — hitscan against a rigged character mesh is
+  // both slow and inconsistent between clients.
+  // -------------------------------------------------------------------------
+  _buildAvatar() {
+    const bodyMat = new THREE.MeshStandardMaterial({
+      color: this.color, roughness: 0.55, metalness: 0.15,
+    });
+    const darkMat = new THREE.MeshStandardMaterial({
+      color: 0x1b2028, roughness: 0.7, metalness: 0.2,
+    });
+
+    // --- body: capsule from knees to shoulders ---
+    const bodyHeight = PLAYER.height - 0.55;
+    const body = new THREE.Mesh(
+      new THREE.CapsuleGeometry(PLAYER.radius * 0.82, bodyHeight - PLAYER.radius * 1.64, 6, 12),
+      bodyMat,
+    );
+    body.position.y = bodyHeight / 2 + 0.1;
+    body.castShadow = true;
+    body.userData.playerId = this.id;
+    body.userData.hitZone = 'body';
+    this.group.add(body);
+    this.hitBody = body;
+
+    // --- head: separate mesh so headshots are a real thing ---
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.19, 14, 12), bodyMat);
+    head.position.y = PLAYER.height - 0.18;
+    head.castShadow = true;
+    head.userData.playerId = this.id;
+    head.userData.hitZone = 'head';
+    this.group.add(head);
+    this.hitHead = head;
+
+    // --- yaw pivot: everything that should face where they're looking ---
+    this.yawPivot = new THREE.Group();
+    this.yawPivot.position.y = PLAYER.height - 0.35;
+    this.group.add(this.yawPivot);
+
+    // visor, so you can tell front from back at a glance
+    const visor = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.07, 0.06), darkMat);
+    visor.position.set(0, 0.17, -0.16);
+    this.yawPivot.add(visor);
+
+    // held weapon
+    const gun = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.13, 0.72), darkMat);
+    gun.position.set(0.24, -0.16, -0.34);
+    gun.castShadow = true;
+    this.yawPivot.add(gun);
+    this.gun = gun;
+
+    // muzzle flash, toggled by the FIRING flag
+    this.muzzle = new THREE.PointLight(0xffcc66, 0, 6, 2);
+    this.muzzle.position.set(0.24, -0.16, -0.75);
+    this.yawPivot.add(this.muzzle);
+
+    this.nameplate = makeNameplate(this.name, this.color);
+    this.nameplate.position.y = PLAYER.height + 0.42;
+    this.group.add(this.nameplate);
+  }
+
+  /** @param {any[]} row [id,x,y,z,yaw,pitch,flags] */
+  pushSnapshot(row, receivedAt) {
+    this.buffer.push({
+      t: receivedAt,
+      x: row[1], y: row[2], z: row[3],
+      yaw: row[4], pitch: row[5], flags: row[6],
+    });
+    if (this.buffer.length > MAX_BUFFER) this.buffer.shift();
+  }
+
+  /** Jump straight to a position with no interpolation (spawn / teleport). */
+  snapTo(pos, yaw) {
+    this.buffer.length = 0;
+    this.group.position.set(pos[0], pos[1], pos[2]);
+    this.yawPivot.rotation.y = yaw;
+  }
+
+  /** @param {number} now performance.now() */
+  update(now, dt) {
+    const renderTime = now - INTERP_DELAY_MS;
+    const buf = this.buffer;
+
+    if (buf.length === 0) return;
+
+    // Find the two snapshots bracketing renderTime.
+    let older = null;
+    let newer = null;
+    for (let i = buf.length - 1; i >= 0; i--) {
+      if (buf[i].t <= renderTime) {
+        older = buf[i];
+        newer = buf[i + 1] ?? null;
+        break;
+      }
+    }
+
+    let state;
+    if (older && newer) {
+      // The good case: interpolate between two real observations.
+      const span = newer.t - older.t;
+      const alpha = span > 0 ? (renderTime - older.t) / span : 0;
+      state = {
+        x: lerp(older.x, newer.x, alpha),
+        y: lerp(older.y, newer.y, alpha),
+        z: lerp(older.z, newer.z, alpha),
+        yaw: lerpAngle(older.yaw, newer.yaw, alpha),
+        pitch: lerp(older.pitch, newer.pitch, alpha),
+        flags: newer.flags,
+      };
+    } else {
+      // Not enough history yet (just joined), or we've run dry because their
+      // packets stopped arriving. Hold on the closest known state rather than
+      // extrapolating — a frozen player reads better than a sliding ghost.
+      state = older ?? buf[0];
+    }
+
+    this.group.position.set(state.x, state.y, state.z);
+    this.yawPivot.rotation.y = state.yaw;
+    this.gun.rotation.x = THREE.MathUtils.clamp(state.pitch, -1.2, 1.2);
+
+    const isDead = !!(state.flags & FLAG.DEAD);
+    if (isDead !== this.dead) {
+      this.dead = isDead;
+      this.group.visible = !isDead;
+    }
+
+    // Muzzle flash decay — the flag is only set for the frames they fired.
+    const firing = !!(state.flags & FLAG.FIRING);
+    this.muzzle.intensity = firing ? 7 : Math.max(0, this.muzzle.intensity - dt * 40);
+
+    // Nameplates always face the viewer. Sprites do this for free.
+    // Fade distant ones so a crowded arena doesn't turn into a wall of text.
+  }
+
+  /** Called once per frame from main with the camera, for nameplate fading. */
+  updateNameplate(camera) {
+    const dist = this.group.position.distanceTo(camera.position);
+    this.nameplate.material.opacity = THREE.MathUtils.clamp(1.6 - dist / 45, 0.15, 1);
+    // Keep apparent size roughly constant with distance, but clamp so far-away
+    // plates don't become unreadably tiny or absurdly huge up close.
+    const scale = THREE.MathUtils.clamp(dist * 0.055, 0.5, 2.2);
+    this.nameplate.scale.set(scale * 1.9, scale * 0.5, 1);
+  }
+
+  /** Meshes hitscan rays should test against. */
+  hitTargets() {
+    return this.dead ? [] : [this.hitBody, this.hitHead];
+  }
+
+  dispose() {
+    this.scene.remove(this.group);
+    this.group.traverse((obj) => {
+      obj.geometry?.dispose();
+      if (obj.material) {
+        if (obj.material.map) obj.material.map.dispose();
+        obj.material.dispose();
+      }
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Nameplate: text rendered to a canvas, used as a sprite texture.
+// Cheaper and sharper than any 3D text geometry, and always camera-facing.
+// ---------------------------------------------------------------------------
+function makeNameplate(name, color) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+
+  ctx.fillStyle = 'rgba(8,12,17,0.62)';
+  roundRect(ctx, 6, 10, 244, 44, 9);
+  ctx.fill();
+
+  ctx.font = 'bold 30px ui-monospace, Menlo, monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = `#${color.getHexString()}`;
+  ctx.fillText(name.slice(0, 14), 128, 33);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: texture,
+    transparent: true,
+    // Draw on top of geometry so nameplates never clip into walls.
+    depthTest: false,
+    depthWrite: false,
+  }));
+  sprite.renderOrder = 999;
+  sprite.scale.set(1.9, 0.48, 1);
+  return sprite;
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+const lerp = (a, b, t) => a + (b - a) * t;
+
+/** Shortest-path angle lerp, so spinning past ±π doesn't whip around. */
+function lerpAngle(a, b, t) {
+  let diff = b - a;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  return a + diff * t;
+}

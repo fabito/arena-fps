@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Arena FPS</title>
+
+<!--
+  The importmap is what lets us write `import * as THREE from 'three'` in plain
+  <script type="module"> files with no bundler, no npm install, no build step.
+  The browser resolves the bare specifier straight to the CDN URL.
+
+  Pin the version. An unpinned CDN import is a remote code change you didn't
+  make and can't reproduce.
+-->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.169.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.169.0/examples/jsm/"
+  }
+}
+</script>
+
+<style>
+  :root {
+    --accent: #4cc9f0;
+    --danger: #f72585;
+    --ink: #e8eef2;
+    --hud-font: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    background: #0b0f14; color: var(--ink);
+    font-family: var(--hud-font);
+    user-select: none;
+  }
+
+  canvas { display: block; }
+
+  /* Every HUD layer sits above the canvas and ignores clicks by default. */
+  #hud {
+    position: fixed; inset: 0; pointer-events: none; z-index: 10;
+  }
+
+  /* ---------------- crosshair ---------------- */
+  #crosshair {
+    position: absolute; left: 50%; top: 50%;
+    width: 22px; height: 22px; margin: -11px 0 0 -11px;
+    opacity: 0.9;
+  }
+  #crosshair span {
+    position: absolute; background: #fff;
+    box-shadow: 0 0 2px rgba(0,0,0,.9);
+  }
+  #crosshair .t, #crosshair .b { left: 50%; width: 2px; height: 7px; margin-left: -1px; }
+  #crosshair .l, #crosshair .r { top: 50%; height: 2px; width: 7px; margin-top: -1px; }
+  #crosshair .t { top: 0; } #crosshair .b { bottom: 0; }
+  #crosshair .l { left: 0; } #crosshair .r { right: 0; }
+  #crosshair .dot {
+    left: 50%; top: 50%; width: 2px; height: 2px; margin: -1px 0 0 -1px;
+    background: var(--accent);
+  }
+
+  /* Hit marker: brief X over the crosshair when your shot lands. */
+  #hitmarker {
+    position: absolute; left: 50%; top: 50%;
+    width: 26px; height: 26px; margin: -13px 0 0 -13px;
+    opacity: 0; transition: opacity 90ms linear;
+  }
+  #hitmarker.show { opacity: 1; transition: none; }
+  #hitmarker span {
+    position: absolute; left: 50%; top: 50%;
+    width: 2px; height: 14px; margin: -7px 0 0 -1px;
+    background: var(--danger);
+  }
+  #hitmarker span:first-child { transform: rotate(45deg); }
+  #hitmarker span:last-child  { transform: rotate(-45deg); }
+
+  /* ---------------- bottom-left: health ---------------- */
+  #vitals {
+    position: absolute; left: 24px; bottom: 24px;
+    display: flex; align-items: flex-end; gap: 14px;
+  }
+  #health-wrap { width: 200px; }
+  #health-label {
+    font-size: 11px; letter-spacing: .18em; opacity: .55; margin-bottom: 5px;
+  }
+  #health-bar {
+    height: 9px; background: rgba(255,255,255,.12);
+    border-radius: 2px; overflow: hidden;
+  }
+  #health-fill {
+    height: 100%; width: 100%; background: var(--accent);
+    transition: width 140ms ease-out, background 200ms;
+  }
+  #health-num { font-size: 30px; font-weight: 700; line-height: .85; min-width: 66px; }
+
+  /* ---------------- bottom-right: ammo ---------------- */
+  #ammo {
+    position: absolute; right: 26px; bottom: 22px; text-align: right;
+  }
+  #ammo-count { font-size: 40px; font-weight: 700; line-height: .9; }
+  #ammo-count.empty { color: var(--danger); }
+  #ammo-name { font-size: 11px; letter-spacing: .18em; opacity: .55; margin-top: 4px; }
+  #reloading {
+    font-size: 12px; letter-spacing: .12em; color: var(--accent);
+    margin-top: 6px; visibility: hidden;
+  }
+  #reloading.show { visibility: visible; }
+
+  /* ---------------- top-right: scoreboard ---------------- */
+  #scores {
+    position: absolute; right: 20px; top: 18px;
+    min-width: 200px; font-size: 12px;
+    background: rgba(8,12,17,.55); backdrop-filter: blur(6px);
+    border: 1px solid rgba(255,255,255,.08); border-radius: 6px;
+    padding: 9px 11px;
+  }
+  #scores h3 {
+    margin: 0 0 7px; font-size: 10px; letter-spacing: .2em;
+    opacity: .5; font-weight: 500;
+  }
+  .score-row {
+    display: grid; grid-template-columns: 9px 1fr auto auto;
+    gap: 8px; align-items: center; padding: 2px 0;
+  }
+  .score-row.me { color: var(--accent); }
+  .score-dot { width: 9px; height: 9px; border-radius: 50%; }
+  .score-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .score-k { font-weight: 700; min-width: 20px; text-align: right; }
+  .score-d { opacity: .45; min-width: 20px; text-align: right; }
+
+  /* ---------------- top-left: connection / ping ---------------- */
+  #netinfo {
+    position: absolute; left: 20px; top: 18px;
+    font-size: 11px; letter-spacing: .1em; opacity: .5;
+  }
+  #netinfo .bad { color: var(--danger); opacity: 1; }
+
+  /* ---------------- centre-left: kill feed ---------------- */
+  #killfeed {
+    position: absolute; right: 20px; top: 130px;
+    display: flex; flex-direction: column; align-items: flex-end; gap: 4px;
+    font-size: 12px;
+  }
+  .kf {
+    background: rgba(8,12,17,.6); border-radius: 4px;
+    padding: 4px 9px; animation: kfIn 160ms ease-out;
+  }
+  .kf .arrow { opacity: .5; margin: 0 6px; }
+  @keyframes kfIn { from { opacity: 0; transform: translateX(14px); } }
+
+  /* ---------------- full-screen overlays ---------------- */
+  #damage-flash {
+    position: absolute; inset: 0; opacity: 0;
+    background: radial-gradient(ellipse at center,
+      rgba(247,37,133,0) 35%, rgba(247,37,133,.55) 100%);
+    transition: opacity 350ms ease-out;
+  }
+  #damage-flash.show { opacity: 1; transition: none; }
+
+  #death {
+    position: absolute; inset: 0;
+    display: none; place-items: center; text-align: center;
+    background: rgba(6,9,13,.72); backdrop-filter: blur(3px);
+  }
+  #death.show { display: grid; }
+  #death h2 {
+    margin: 0 0 8px; font-size: 44px; letter-spacing: .1em;
+    font-weight: 700; color: var(--danger);
+  }
+  #death p { margin: 4px 0; opacity: .75; }
+  #respawn-timer { font-size: 15px; letter-spacing: .1em; margin-top: 14px; opacity: .6; }
+
+  /* ---------------- start menu (the only interactive layer) ---------------- */
+  #menu {
+    position: fixed; inset: 0; z-index: 20;
+    display: grid; place-items: center;
+    background:
+      radial-gradient(1200px 700px at 50% -10%, #16283a 0%, #0b0f14 60%);
+  }
+  #menu.hidden { display: none; }
+  #menu-card { width: min(440px, calc(100vw - 40px)); text-align: center; }
+  #menu h1 {
+    margin: 0 0 4px; font-size: 42px; letter-spacing: .16em; font-weight: 800;
+  }
+  #menu .sub {
+    font-size: 11px; letter-spacing: .3em; opacity: .45; margin-bottom: 30px;
+  }
+  #menu input {
+    width: 100%; padding: 13px 15px; font: inherit; font-size: 15px;
+    color: var(--ink); background: rgba(255,255,255,.06);
+    border: 1px solid rgba(255,255,255,.14); border-radius: 7px;
+    text-align: center; letter-spacing: .06em; margin-bottom: 11px;
+  }
+  #menu input:focus { outline: none; border-color: var(--accent); }
+  #menu button {
+    width: 100%; padding: 14px; font: inherit; font-size: 14px;
+    font-weight: 700; letter-spacing: .16em; cursor: pointer;
+    color: #061016; background: var(--accent);
+    border: 0; border-radius: 7px;
+  }
+  #menu button:hover { filter: brightness(1.12); }
+  #menu button:disabled { opacity: .4; cursor: default; filter: none; }
+
+  #controls {
+    margin-top: 30px; font-size: 12px; line-height: 2;
+    opacity: .55; text-align: left;
+    display: grid; grid-template-columns: auto 1fr; gap: 0 16px;
+  }
+  #controls kbd {
+    background: rgba(255,255,255,.09); border: 1px solid rgba(255,255,255,.14);
+    border-bottom-width: 2px; border-radius: 4px;
+    padding: 1px 6px; font: inherit; font-size: 11px;
+  }
+  #menu-status { margin-top: 18px; font-size: 12px; min-height: 18px; opacity: .7; }
+  #menu-status.error { color: var(--danger); opacity: 1; }
+
+  /* Shown when the browser drops pointer lock (Esc, alt-tab). */
+  #paused {
+    position: fixed; inset: 0; z-index: 15; display: none; place-items: center;
+    background: rgba(6,9,13,.6); backdrop-filter: blur(4px);
+    cursor: pointer; text-align: center;
+  }
+  #paused.show { display: grid; }
+  #paused div { font-size: 13px; letter-spacing: .16em; opacity: .8; }
+  #paused strong { display: block; font-size: 24px; margin-bottom: 10px; letter-spacing: .1em; }
+</style>
+</head>
+<body>
+
+<!-- ======================= in-game HUD ======================= -->
+<div id="hud">
+  <div id="netinfo">connecting…</div>
+
+  <div id="crosshair">
+    <span class="t"></span><span class="b"></span>
+    <span class="l"></span><span class="r"></span>
+    <span class="dot"></span>
+  </div>
+  <div id="hitmarker"><span></span><span></span></div>
+
+  <div id="scores"><h3>DEATHMATCH</h3><div id="score-rows"></div></div>
+  <div id="killfeed"></div>
+
+  <div id="vitals">
+    <div id="health-num">100</div>
+    <div id="health-wrap">
+      <div id="health-label">HEALTH</div>
+      <div id="health-bar"><div id="health-fill"></div></div>
+    </div>
+  </div>
+
+  <div id="ammo">
+    <div id="ammo-count">30<span style="opacity:.4;font-size:22px">/30</span></div>
+    <div id="ammo-name">RIFLE</div>
+    <div id="reloading">RELOADING</div>
+  </div>
+
+  <div id="damage-flash"></div>
+
+  <div id="death">
+    <div>
+      <h2>ELIMINATED</h2>
+      <p id="death-by">—</p>
+      <div id="respawn-timer">respawning…</div>
+    </div>
+  </div>
+</div>
+
+<!-- ======================= pause / focus-lost ======================= -->
+<div id="paused">
+  <div>
+    <strong>PAUSED</strong>
+    click to resume
+  </div>
+</div>
+
+<!-- ======================= start menu ======================= -->
+<div id="menu">
+  <div id="menu-card">
+    <h1>ARENA</h1>
+    <div class="sub">FREE FOR ALL</div>
+
+    <input id="name-input" type="text" placeholder="callsign" maxlength="16"
+           autocomplete="off" spellcheck="false" />
+    <button id="play-btn" disabled>CONNECTING…</button>
+
+    <div id="menu-status"></div>
+
+    <div id="controls">
+      <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></div><div>move</div>
+      <div><kbd>Mouse</kbd></div><div>look</div>
+      <div><kbd>Click</kbd></div><div>fire (hold for auto)</div>
+      <div><kbd>Space</kbd></div><div>jump</div>
+      <div><kbd>Shift</kbd></div><div>sprint</div>
+      <div><kbd>R</kbd></div><div>reload</div>
+      <div><kbd>M</kbd></div><div>mute sound</div>
+      <div><kbd>Esc</kbd></div><div>release mouse</div>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>

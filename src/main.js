@@ -1,0 +1,485 @@
+// ---------------------------------------------------------------------------
+// main.js
+//
+// Wires everything together and owns the frame loop.
+//
+// Read order for the rest of the codebase:
+//   shared.js  - constants and map data both sides agree on
+//   world.js   - builds the arena, returns collision boxes
+//   input.js   - keyboard, mouse, pointer lock
+//   player.js  - your movement and collision
+//   weapon.js  - firing, hitscan raycast, view model
+//   remote.js  - other players + snapshot interpolation
+//   net.js     - the WebSocket
+//   hud.js     - all DOM
+// ---------------------------------------------------------------------------
+
+import * as THREE from 'three';
+
+import { MSG, FLAG, WEAPON, RESPAWN_MS } from './shared.js';
+import { createWorld } from './world.js';
+import { Input } from './input.js';
+import { Player } from './player.js';
+import { Weapon } from './weapon.js';
+import { RemotePlayer } from './remote.js';
+import { Net } from './net.js';
+import { Hud } from './hud.js';
+import { Audio } from './audio.js';
+
+// ---------------------------------------------------------------------------
+// Renderer
+// ---------------------------------------------------------------------------
+
+const canvas = document.createElement('canvas');
+document.body.appendChild(canvas);
+
+const renderer = new THREE.WebGLRenderer({
+  canvas,
+  antialias: true,
+  powerPreference: 'high-performance',
+});
+// Cap at 2x. On a 3x phone screen you'd be rendering 9x the pixels for a
+// difference nobody can see.
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+// We render two passes (world, then weapon) and clear the depth buffer between
+// them, so we must drive clearing manually.
+renderer.autoClear = false;
+
+const { scene, colliders, hitMeshes } = createWorld();
+
+const camera = new THREE.PerspectiveCamera(85, innerWidth / innerHeight, 0.08, 400);
+
+// --- second pass for the first-person weapon --------------------------------
+// The weapon lives in its own scene with its own camera. This is why your gun
+// never pokes through walls: the world pass finishes, the depth buffer is
+// cleared, and the weapon is drawn on top of everything with a narrower FOV so
+// it doesn't look distorted at the screen edge.
+const viewScene = new THREE.Scene();
+// A narrower FOV than the world camera on purpose: it keeps the weapon from
+// being stretched and distorted at the edge of the frame.
+const viewCamera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.01, 10);
+viewScene.add(new THREE.HemisphereLight(0xcfe0ee, 0x50463a, 2.2));
+const viewKey = new THREE.DirectionalLight(0xffffff, 2.4);
+viewKey.position.set(1.4, 2.4, 1.8);
+viewScene.add(viewKey);
+// Rim light from behind-left so the weapon silhouette separates from the world
+// instead of reading as one black blob in the corner of the screen.
+const viewRim = new THREE.DirectionalLight(0x9fc4e8, 1.1);
+viewRim.position.set(-1.6, 0.6, -1.2);
+viewScene.add(viewRim);
+
+// ---------------------------------------------------------------------------
+// Game objects
+// ---------------------------------------------------------------------------
+
+const input = new Input(canvas);
+const player = new Player(camera, input, colliders);
+const weapon = new Weapon(camera, scene, hitMeshes);
+const hud = new Hud();
+const net = new Net();
+const audio = new Audio();
+
+viewScene.add(weapon.viewModel);
+
+/** @type {Map<number, RemotePlayer>} */
+const remotes = new Map();
+/** Everyone's name/colour, including ourselves — used by the kill feed. */
+const roster = new Map();
+
+const state = {
+  started: false,
+  myId: null,
+  myName: '',
+  lastFiredAt: 0,
+  deathAt: 0,
+  killerId: null,
+  scores: [],
+  netBase: 'connecting\u2026',
+  lastFootstepAt: 0,
+  lastDryFireAt: 0,
+};
+
+/** Set the persistent net readout, remembering it so we can flash over it. */
+function setNetBase(text, bad = false) {
+  state.netBase = text;
+  hud.setNetInfo(text, bad);
+}
+
+let netFlashTimer = null;
+function flashNetInfo(text) {
+  hud.setNetInfo(text);
+  clearTimeout(netFlashTimer);
+  netFlashTimer = setTimeout(() => hud.setNetInfo(state.netBase), 1200);
+}
+
+// ---------------------------------------------------------------------------
+// Menu / connection
+// ---------------------------------------------------------------------------
+
+const menu = document.getElementById('menu');
+const paused = document.getElementById('paused');
+const nameInput = document.getElementById('name-input');
+const playBtn = document.getElementById('play-btn');
+const menuStatus = document.getElementById('menu-status');
+
+nameInput.value = localStorage.getItem('arena.name') || '';
+
+function setMenuStatus(text, isError = false) {
+  menuStatus.textContent = text;
+  menuStatus.classList.toggle('error', isError);
+}
+
+(async function bootstrap() {
+  try {
+    await net.connect();
+    playBtn.disabled = false;
+    playBtn.textContent = 'DEPLOY';
+    setNetBase('connected');
+    nameInput.focus();
+  } catch (err) {
+    playBtn.textContent = 'OFFLINE';
+    setMenuStatus(`${err.message}. Is the server running? (npm start)`, true);
+    setNetBase('disconnected', true);
+  }
+})();
+
+function startGame() {
+  if (state.started || playBtn.disabled) return;
+
+  // This call has to happen inside the click handler. An AudioContext created
+  // outside a user gesture is born suspended and never makes a sound.
+  audio.unlock();
+  audio.uiClick();
+
+  const name = (nameInput.value || '').trim().slice(0, 16);
+  localStorage.setItem('arena.name', name);
+
+  playBtn.disabled = true;
+  setMenuStatus('joining…');
+  net.hello(name || 'Anon');
+}
+
+playBtn.addEventListener('click', startGame);
+nameInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') startGame();
+});
+
+// Clicking the pause overlay re-acquires pointer lock. Pointer lock can only be
+// requested from a user gesture, which is exactly what this click is.
+paused.addEventListener('click', () => {
+  if (!state.started) return;
+  // Browsers suspend audio for background tabs, so resume on the way back in.
+  audio.unlock();
+  input.requestLock();
+});
+
+input.onLockChange((locked) => {
+  if (!state.started) return;
+  paused.classList.toggle('show', !locked);
+});
+
+// ---------------------------------------------------------------------------
+// Network handlers
+// ---------------------------------------------------------------------------
+
+net.on(MSG.INIT, (msg) => {
+  state.myId = msg.id;
+  state.myName = msg.you.name;
+  roster.set(msg.you.id, { id: msg.you.id, name: msg.you.name, color: msg.you.color });
+
+  player.respawn(msg.you.pos, msg.you.yaw);
+  weapon.resetForSpawn();
+
+  for (const p of msg.players) {
+    roster.set(p.id, { id: p.id, name: p.name, color: p.color });
+    addRemote(p);
+  }
+
+  state.started = true;
+  state.lastFootstepAt = player.groundDistance;
+  menu.classList.add('hidden');
+  input.requestLock();
+  hud.setHealth(player.health);
+  setNetBase(`#${msg.id} · ${msg.tickHz}Hz`);
+});
+
+net.on(MSG.JOIN, (msg) => {
+  roster.set(msg.player.id, {
+    id: msg.player.id, name: msg.player.name, color: msg.player.color,
+  });
+  addRemote(msg.player);
+  audio.notify(true);
+});
+
+net.on(MSG.LEAVE, (msg) => {
+  remotes.get(msg.id)?.dispose();
+  remotes.delete(msg.id);
+  audio.notify(false);
+});
+
+net.on(MSG.SNAPSHOT, (msg) => {
+  const now = performance.now();
+  for (const row of msg.players) {
+    if (row[0] === state.myId) continue; // never let the server move us
+    remotes.get(row[0])?.pushSnapshot(row, now);
+  }
+});
+
+net.on(MSG.TRACER, (msg) => {
+  weapon.spawnRemoteTracer(msg.from, msg.to);
+
+  // Positional gunshot, delayed by how long the sound takes to reach us.
+  const dx = msg.from[0] - camera.position.x;
+  const dy = msg.from[1] - camera.position.y;
+  const dz = msg.from[2] - camera.position.z;
+  audio.shoot(msg.from, Math.hypot(dx, dy, dz));
+});
+
+net.on(MSG.DAMAGED, (msg) => {
+  if (player.dead) return;
+
+  const fatal = player.applyDamage(msg.amount);
+  hud.setHealth(player.health);
+  hud.showDamage();
+  audio.damaged();
+
+  if (fatal) {
+    audio.death();
+    state.deathAt = performance.now();
+    state.killerId = msg.by;
+    net.reportDeath(msg.by, msg.headshot);
+    hud.showDeath(roster.get(msg.by)?.name ?? null, msg.headshot);
+    input.releaseLock();
+  }
+});
+
+net.on(MSG.KILL, (msg) => {
+  const victim = roster.get(msg.victim);
+  const killer = msg.killer != null ? roster.get(msg.killer) : null;
+  if (victim) hud.addKillFeed(killer, victim, msg.headshot, state.myId);
+
+  // Confirm chime only when WE got the kill (and didn't kill ourselves).
+  if (msg.killer === state.myId && msg.victim !== state.myId) audio.kill();
+
+  // Hide the victim's avatar immediately rather than waiting for the DEAD flag
+  // in the next snapshot — 50ms of a corpse standing there looks broken.
+  const remote = remotes.get(msg.victim);
+  if (remote) {
+    remote.dead = true;
+    remote.group.visible = false;
+  }
+});
+
+net.on(MSG.SPAWNED, (msg) => {
+  if (msg.id === state.myId) {
+    player.respawn(msg.pos, msg.yaw);
+    weapon.resetForSpawn();
+    hud.setHealth(player.health);
+    hud.hideDeath();
+    state.killerId = null;
+    state.lastFootstepAt = player.groundDistance;
+    audio.respawn();
+    input.requestLock();
+    return;
+  }
+  const remote = remotes.get(msg.id);
+  if (remote) {
+    remote.dead = false;
+    remote.group.visible = true;
+    remote.snapTo(msg.pos, msg.yaw);
+  }
+});
+
+net.on(MSG.SCORES, (msg) => {
+  state.scores = msg.scores;
+  for (const s of msg.scores) {
+    if (!roster.has(s.id)) roster.set(s.id, { id: s.id, name: s.name, color: s.color });
+  }
+  hud.setScores(msg.scores, state.myId);
+});
+
+net.on('disconnected', () => {
+  setNetBase('connection lost', true);
+  input.releaseLock();
+  if (!state.started) {
+    playBtn.disabled = true;
+    playBtn.textContent = 'OFFLINE';
+    setMenuStatus('Lost connection to the server.', true);
+  }
+});
+
+net.on('error', (msg) => {
+  setMenuStatus(msg.message ?? 'Server error', true);
+});
+
+function addRemote(info) {
+  if (info.id === state.myId || remotes.has(info.id)) return;
+  const remote = new RemotePlayer(info, scene);
+  if (info.pos) remote.snapTo(info.pos, info.yaw ?? 0);
+  remote.dead = !!info.dead;
+  remote.group.visible = !remote.dead;
+  remotes.set(info.id, remote);
+}
+
+// ---------------------------------------------------------------------------
+// Input actions
+// ---------------------------------------------------------------------------
+
+input.onPress('KeyR', () => {
+  if (player.dead) return;
+  if (weapon.startReload()) audio.reload(WEAPON.reloadMs);
+});
+
+input.onPress('KeyM', () => {
+  const muted = audio.toggleMute();
+  flashNetInfo(muted ? 'sound off' : 'sound on');
+});
+
+// ---------------------------------------------------------------------------
+// Frame loop
+// ---------------------------------------------------------------------------
+
+let lastFrame = performance.now();
+
+function frame() {
+  requestAnimationFrame(frame);
+
+  const now = performance.now();
+  // Clamp dt. A tab that was backgrounded for 10 seconds would otherwise hand
+  // us dt=10 and teleport the player through the entire map.
+  const dt = Math.min((now - lastFrame) / 1000, 0.05);
+  lastFrame = now;
+
+  if (!state.started) {
+    render();
+    return;
+  }
+
+  // --- respawn countdown ---------------------------------------------------
+  if (player.dead) {
+    const remaining = (RESPAWN_MS - (now - state.deathAt)) / 1000;
+    hud.setRespawnCountdown(Math.max(0, remaining));
+  }
+
+  // --- firing --------------------------------------------------------------
+  if (input.locked && !player.dead) {
+    if (input.mouseDown) {
+      const shot = weapon.tryFire(player, [...remotes.values()], now);
+      if (shot) {
+        state.lastFiredAt = now;
+        net.shoot(shot.from, shot.to);
+        audio.shoot(); // 2D, unattenuated: it's our own gun
+
+        if (shot.hitPlayer) {
+          // Client-authoritative: we tell the server we hit them, and it
+          // relays the damage. See validateHit() in server.js.
+          net.reportHit(shot.hitPlayer.id, shot.hitPlayer.damage, shot.hitPlayer.headshot);
+          hud.showHitmarker(shot.hitPlayer.headshot);
+          audio.hitConfirm(shot.hitPlayer.headshot);
+        } else {
+          // Bullet hit geometry: play the impact from where it landed, so you
+          // can hear roughly where your misses are going.
+          const dist = shot.from.distanceTo(shot.to);
+          if (dist < 60) audio.impact(shot.to.toArray(), dist);
+        }
+      } else if (weapon.reloading && now - state.lastDryFireAt > 400) {
+        // Clicking mid-reload gives a dry mechanical click rather than silence.
+        state.lastDryFireAt = now;
+        audio.dryFire();
+      }
+    }
+  }
+
+  // Auto-reload lives OUTSIDE the pointer-lock check on purpose: if you empty
+  // the magazine and then tab away, the reload should still finish rather than
+  // leaving you holding an empty rifle when you come back.
+  if (!player.dead && weapon.isEmpty && !weapon.reloading) {
+    if (weapon.startReload(now)) audio.reload(WEAPON.reloadMs);
+  }
+
+  // --- simulate ------------------------------------------------------------
+  player.update(dt);
+  weapon.update(dt, player, now);
+
+  // --- movement audio ------------------------------------------------------
+  // Footsteps are paced by DISTANCE TRAVELLED, not by a timer. Tie them to a
+  // timer and they desync from your actual speed the moment you sprint, stop
+  // against a wall, or get slowed down.
+  if (!player.dead) {
+    if (player.justJumped) audio.jump();
+    if (player.justLanded) audio.land(player.landSpeed);
+
+    if (player.onGround) {
+      const stride = input.sprinting ? 2.4 : 1.95;
+      if (player.groundDistance - state.lastFootstepAt >= stride) {
+        state.lastFootstepAt = player.groundDistance;
+        audio.footstep(input.sprinting ? 1.25 : 1);
+      }
+    } else {
+      // Airborne: reset the accumulator so you don't land and immediately
+      // trigger a step from distance banked before the jump.
+      state.lastFootstepAt = player.groundDistance;
+    }
+  }
+
+  // Positional audio needs to know where the ears are and which way they face.
+  audio.updateListener(camera);
+
+  for (const remote of remotes.values()) {
+    remote.update(now, dt);
+    remote.updateNameplate(camera);
+  }
+
+  // --- upload our state ----------------------------------------------------
+  let flags = 0;
+  if (player.dead) flags |= FLAG.DEAD;
+  if (player.onGround) flags |= FLAG.GROUNDED;
+  // Keep FIRING set for ~80ms so a 20Hz snapshot can't miss the muzzle flash.
+  if (now - state.lastFiredAt < 80) flags |= FLAG.FIRING;
+  net.sendState(player, flags, now);
+
+  hud.setAmmo(weapon.ammo, weapon.reloading);
+
+  render();
+}
+
+function render() {
+  renderer.clear();
+  renderer.render(scene, camera);
+
+  // Weapon pass: clear only depth, so the world's colours stay but the weapon
+  // can never be occluded by it.
+  renderer.clearDepth();
+  renderer.render(viewScene, viewCamera);
+}
+
+// ---------------------------------------------------------------------------
+// Resize
+// ---------------------------------------------------------------------------
+
+addEventListener('resize', () => {
+  const w = innerWidth;
+  const h = innerHeight;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  viewCamera.aspect = w / h;
+  viewCamera.updateProjectionMatrix();
+});
+
+// Losing the WebGL context happens on GPU driver resets and tab suspension.
+// Without this handler the screen just goes black with no explanation.
+canvas.addEventListener('webglcontextlost', (e) => {
+  e.preventDefault();
+  setNetBase('graphics context lost — reload', true);
+});
+
+requestAnimationFrame(frame);
+
+// Expose for poking around in devtools. Remove before you ship anything real.
+Object.assign(globalThis, { THREE, scene, player, weapon, net, remotes, roster, state, audio, hud });

@@ -1,0 +1,14 @@
+{
+  "name": "arena-fps",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Browser multiplayer FPS deathmatch - vanilla JS + Three.js (CDN) + Node WebSocket relay",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
