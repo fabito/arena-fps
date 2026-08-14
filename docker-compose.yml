@@ -1,0 +1,84 @@
+# ---------------------------------------------------------------------------
+# Two services: the game, and the tunnel in front of it.
+#
+#   cp .env.example .env      # paste your tunnel token
+#   docker compose up -d
+#   docker compose logs -f
+#   docker compose down
+#
+# The token comes from the environment (compose reads ./.env automatically),
+# never from the image or a command line. Inside the tunnel's config, the
+# public hostname points at http://arena:3000 - "arena" is the service name,
+# resolved by compose's DNS on the shared network.
+#
+# LAN-only, no tunnel: leave CLOUDFLARED_TUNNEL_TOKEN empty in .env and run
+#   docker compose up -d arena
+# (the var still has to exist - compose interpolates the whole file before it
+# works out which services you asked for, so `up arena` alone can't dodge it.)
+# ---------------------------------------------------------------------------
+name: arena-fps
+
+services:
+  arena:
+    build: .
+    image: arena-fps
+    restart: unless-stopped
+    # Publishing is only for LAN play and debugging - the tunnel reaches the
+    # game over the compose network, not through this port. Set
+    # BIND_ADDR=127.0.0.1 to keep it off the network entirely.
+    ports:
+      - "${BIND_ADDR:-0.0.0.0}:${PORT:-3000}:3000"
+    environment:
+      # Match tuning - see README. Empty values fall back to the defaults.
+      MAP: "${MAP:-}"
+      SCORE_LIMIT: "${SCORE_LIMIT:-}"
+      ROUND_MINUTES: "${ROUND_MINUTES:-}"
+      INTERMISSION_SECONDS: "${INTERMISSION_SECONDS:-}"
+    # HEALTHCHECK comes from the Dockerfile; cloudflared waits on it below.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Its own container, its own restart loop, its own logs. Upgrading the
+  # connector is `docker compose pull cloudflared && docker compose up -d
+  # cloudflared`, and the game never stops.
+  cloudflared:
+    image: cloudflare/cloudflared:${CLOUDFLARED_TAG:-latest}
+    restart: unless-stopped
+    # No --token on the command line: cloudflared reads TUNNEL_TOKEN itself, so
+    # the secret stays out of the compose file, your shell history and the host
+    # process list. It IS still readable via `docker inspect` - anyone who can
+    # talk to the docker socket owns the box anyway.
+    command: tunnel --no-autoupdate --metrics 0.0.0.0:2000 run
+    environment:
+      # For real secret hygiene, cloudflared also reads TUNNEL_TOKEN_FILE - see
+      # the commented `secrets:` block at the bottom of this file.
+      #
+      # `?` not `:?` on purpose: an *unset* var is a config error with the hint
+      # below, but an *empty* one is allowed so the LAN-only path above works.
+      TUNNEL_TOKEN: "${CLOUDFLARED_TUNNEL_TOKEN?not set - run `cp .env.example .env` and paste your tunnel token in (leave it empty if you only want the game: docker compose up -d arena)}"
+      TUNNEL_LOGLEVEL: "${CLOUDFLARED_LOGLEVEL:-info}"
+    depends_on:
+      arena:
+        condition: service_healthy
+    # Loopback only: `curl -s localhost:2000/ready` to see connector status.
+    ports:
+      - "127.0.0.1:${METRICS_PORT:-2000}:2000"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+# Prefer the token in a file rather than the environment? cloudflared reads
+# TUNNEL_TOKEN_FILE too. Replace the TUNNEL_TOKEN line above with
+#     TUNNEL_TOKEN_FILE: /run/secrets/tunnel_token
+# add to the cloudflared service
+#     secrets:
+#       - tunnel_token
+# and uncomment:
+#
+# secrets:
+#   tunnel_token:
+#     file: ./tunnel_token.txt
