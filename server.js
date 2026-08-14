@@ -25,13 +25,34 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 
 import {
-  MSG, COLORS, TICK_MS, TICK_HZ, RESPAWN_MS, PROTOCOL_VERSION, randomSpawn,
+  MSG, COLORS, TICK_MS, TICK_HZ, RESPAWN_MS, PROTOCOL_VERSION, MATCH,
   MAX_HIT_DAMAGE, MIN_SHOT_INTERVAL_MS, MAX_WEAPON_RANGE,
+  MAP_ORDER, DEFAULT_MAP_ID, isMapId, getMap,
+  voteCandidates, pickSpawn, assignSpawns,
 } from './src/shared.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
+
+/**
+ * Match tuning, overridable per server without editing code:
+ *   MAP=spire SCORE_LIMIT=15 ROUND_MINUTES=5 npm start
+ *
+ * INTERMISSION_SECONDS mostly exists so the rotation can be exercised in
+ * seconds instead of minutes when testing.
+ */
+const RULES = {
+  scoreLimit: positive(process.env.SCORE_LIMIT) ?? MATCH.scoreLimit,
+  roundMs: (positive(process.env.ROUND_MINUTES) ?? MATCH.roundMs / 60_000) * 60_000,
+  intermissionMs: (positive(process.env.INTERMISSION_SECONDS) ?? MATCH.intermissionMs / 1000) * 1000,
+  voteOptions: MATCH.voteOptions,
+};
+
+function positive(raw) {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
 
 // ---------------------------------------------------------------------------
 // Static file server
@@ -113,6 +134,147 @@ const httpServer = http.createServer(async (req, res) => {
 const clients = new Map();
 let nextId = 1;
 let colorCursor = 0;
+
+// ---------------------------------------------------------------------------
+// Round and map state
+//
+// The server owns the active map, the clock and the ballot. It has to: everyone
+// must be standing on the same geometry at the same moment, and a client that
+// picked its own map would be shooting at people who aren't where it thinks.
+//
+// Two ways the map changes:
+//   1. A round ends (score limit or clock) -> intermission -> the vote winner,
+//      or the next map in rotation if nobody voted.
+//   2. Rock the vote: mid-round, if a MAJORITY of connected players vote for
+//      the same map, it switches immediately.
+// ---------------------------------------------------------------------------
+
+let activeMapId = isMapId(process.env.MAP) ? process.env.MAP : DEFAULT_MAP_ID;
+/** @type {'live'|'intermission'} */
+let phase = 'live';
+let phaseEndsAt = Date.now() + RULES.roundMs;
+let candidates = voteCandidates(activeMapId, RULES.voteOptions);
+/** @type {Map<number, string>} clientId -> map id */
+const votes = new Map();
+/**
+ * Incremented on every round start. Pending respawn timers capture it, so a
+ * timer from the previous map can tell that its round is gone and do nothing.
+ */
+let roundSerial = 0;
+
+const activeMap = () => getMap(activeMapId);
+
+/** Players whose vote counts, and who a spawn should avoid. */
+function readyClients() {
+  return [...clients.values()].filter((c) => c.ready);
+}
+
+/** Majority of everyone connected. With one player that's one vote — useful. */
+function votesNeeded() {
+  return Math.floor(readyClients().length / 2) + 1;
+}
+
+function tallyVotes() {
+  const tally = {};
+  for (const id of candidates) tally[id] = 0;
+  for (const mapId of votes.values()) {
+    if (mapId in tally) tally[mapId]++;
+  }
+  return tally;
+}
+
+/**
+ * Everything the client needs to render the match state, as one blob. Sent
+ * whole rather than as separate fields so the map, the clock and the ballot can
+ * never disagree on a client.
+ *
+ * `endsIn` is a duration, not a timestamp: no clock sync required.
+ */
+function matchState() {
+  return {
+    phase,
+    map: activeMapId,
+    endsIn: Math.max(0, phaseEndsAt - Date.now()),
+    scoreLimit: RULES.scoreLimit,
+    candidates: candidates.map((id) => {
+      const m = getMap(id);
+      return { id: m.id, name: m.name, tagline: m.tagline, blurb: m.blurb };
+    }),
+    tally: tallyVotes(),
+    needed: votesNeeded(),
+  };
+}
+
+function broadcastVotes() {
+  broadcast(MSG.VOTES, { tally: tallyVotes(), needed: votesNeeded() });
+}
+
+/** Feet positions of everyone still alive — used to spawn away from trouble. */
+function livingPositions(exceptId = null) {
+  return readyClients()
+    .filter((c) => !c.dead && c.id !== exceptId)
+    .map((c) => c.pos);
+}
+
+/**
+ * Load a map and start a fresh round: scores reset, everyone alive, everyone
+ * placed on a distinct spawn.
+ */
+function startRound(mapId) {
+  roundSerial++;
+  activeMapId = isMapId(mapId) ? mapId : DEFAULT_MAP_ID;
+  phase = 'live';
+  phaseEndsAt = Date.now() + RULES.roundMs;
+  votes.clear();
+  candidates = voteCandidates(activeMapId, RULES.voteOptions);
+
+  const players = readyClients();
+  const spawns = assignSpawns(activeMap(), players.length);
+  players.forEach((c, i) => {
+    c.pos = [...spawns[i].pos];
+    c.yaw = spawns[i].yaw;
+    c.dead = false;
+    c.kills = 0;
+    c.deaths = 0;
+    c.flags = 0;
+  });
+
+  broadcast(MSG.MAP, {
+    match: matchState(),
+    players: players.map((c) => [c.id, c.pos[0], c.pos[1], c.pos[2], round(c.yaw, 3)]),
+  });
+  broadcast(MSG.SCORES, { scores: scoreboard() });
+  console.log(`[game] round start on ${activeMap().name} (${players.length} playing)`);
+}
+
+/** End the round and open the ballot. */
+function endRound(reason) {
+  if (phase !== 'live') return;
+  phase = 'intermission';
+  phaseEndsAt = Date.now() + RULES.intermissionMs;
+  votes.clear();
+
+  const top = scoreboard()[0];
+  const winner = top && top.kills > 0 ? { name: top.name, kills: top.kills } : null;
+  broadcast(MSG.ROUND, { match: matchState(), winner });
+  console.log(`[game] round over (${reason}) — winner: ${winner?.name ?? 'nobody'}`);
+}
+
+/** Plurality wins; ties and an empty ballot fall back to rotation order. */
+function resolveVote() {
+  const tally = tallyVotes();
+  let best = null;
+  let bestCount = 0;
+  for (const id of candidates) {
+    if (tally[id] > bestCount) {
+      bestCount = tally[id];
+      best = id;
+    }
+  }
+  // candidates[0] is the next map in rotation, which is exactly the right
+  // default when nobody could be bothered.
+  return best ?? candidates[0] ?? activeMapId;
+}
 
 const wss = new WebSocketServer({ server: httpServer });
 
@@ -230,7 +392,7 @@ wss.on('connection', (ws, req) => {
           return;
         }
         client.name = sanitizeName(msg.name);
-        const spawn = randomSpawn();
+        const spawn = pickSpawn(activeMap(), livingPositions(client.id));
         client.pos = [...spawn.pos];
         client.yaw = spawn.yaw;
         client.ready = true;
@@ -238,18 +400,46 @@ wss.on('connection', (ws, req) => {
         send(ws, MSG.INIT, {
           id: client.id,
           tickHz: TICK_HZ,
+          // The joiner may have to build a different map than it booted with.
+          match: matchState(),
           you: describe(client),
           players: [...clients.values()].filter((c) => c.ready && c.id !== id).map(describe),
         });
         broadcast(MSG.JOIN, { player: describe(client) }, id);
         broadcast(MSG.SCORES, { scores: scoreboard() });
-        console.log(`[ws] #${id} is "${client.name}"`);
+        // A join changes the majority threshold, so everyone's ballot is stale.
+        broadcastVotes();
+        console.log(`[ws] #${id} is "${client.name}" on ${activeMap().name}`);
         break;
       }
 
       // Keepalive. `lastSeen` was already refreshed above; nothing else to do.
       case MSG.PING:
         break;
+
+      case MSG.VOTE: {
+        if (!client.ready) return;
+        // Only candidates on the current ballot, so a client can't vote a map
+        // into existence or spam-switch to one nobody was offered.
+        if (!candidates.includes(msg.map)) return;
+        if (votes.get(client.id) === msg.map) return; // idempotent
+        votes.set(client.id, msg.map);
+        broadcastVotes();
+
+        // Rock the vote: a mid-round majority switches map immediately.
+        if (phase === 'live') {
+          const tally = tallyVotes();
+          const needed = votesNeeded();
+          for (const id of candidates) {
+            if (tally[id] >= needed) {
+              console.log(`[game] rock the vote passed: ${getMap(id).name}`);
+              startRound(id);
+              return;
+            }
+          }
+        }
+        break;
+      }
 
       case MSG.STATE: {
         if (!client.ready) return;
@@ -338,14 +528,22 @@ wss.on('connection', (ws, req) => {
         console.log(`[game] ${killer ? killer.name : 'the world'} killed ${client.name}`);
 
         // Server owns respawn timing so nobody can insta-respawn.
+        //
+        // The round it belongs to is captured, because a map change during
+        // these 3 seconds already respawned everyone somewhere else and this
+        // timer must not drag them back onto the old map's spawn point.
+        const roundAtDeath = roundSerial;
         setTimeout(() => {
           if (!clients.has(client.id) || !client.dead) return;
-          const spawn = randomSpawn();
+          if (roundSerial !== roundAtDeath) return;
+          const spawn = pickSpawn(activeMap(), livingPositions(client.id));
           client.dead = false;
           client.pos = [...spawn.pos];
           client.yaw = spawn.yaw;
           broadcast(MSG.SPAWNED, { id: client.id, pos: client.pos, yaw: client.yaw });
         }, RESPAWN_MS);
+
+        if (killer && killer.kills >= RULES.scoreLimit) endRound('score limit');
         break;
       }
     }
@@ -353,8 +551,24 @@ wss.on('connection', (ws, req) => {
 
   ws.on('close', () => {
     clients.delete(id);
+    votes.delete(id);
     broadcast(MSG.LEAVE, { id });
     broadcast(MSG.SCORES, { scores: scoreboard() });
+    // Someone leaving lowers the majority threshold, which can be enough to
+    // pass a vote that was one short.
+    if (clients.size > 0) {
+      broadcastVotes();
+      if (phase === 'live') {
+        const tally = tallyVotes();
+        const needed = votesNeeded();
+        for (const mapId of candidates) {
+          if (tally[mapId] >= needed) {
+            startRound(mapId);
+            break;
+          }
+        }
+      }
+    }
     console.log(`[ws] #${id} disconnected (${clients.size} online)`);
   });
 
@@ -388,6 +602,41 @@ function round(n, dp = 2) {
   return Math.round(n * m) / m;
 }
 
+// ---------------------------------------------------------------------------
+// Match clock
+//
+// 1Hz is plenty: the client counts down locally from the `endsIn` duration it
+// was given and only needs the server to tell it when a phase actually flips.
+// ---------------------------------------------------------------------------
+
+let lastResyncAt = Date.now();
+
+setInterval(() => {
+  const now = Date.now();
+
+  // An empty server shouldn't burn through the rotation while nobody watches;
+  // it also shouldn't sit on a finished round forever, so the clock is simply
+  // frozen while there is nobody to play it.
+  if (readyClients().length === 0) {
+    phaseEndsAt = now + (phase === 'live' ? RULES.roundMs : RULES.intermissionMs);
+    return;
+  }
+
+  if (now >= phaseEndsAt) {
+    if (phase === 'live') endRound('time limit');
+    else startRound(resolveVote());
+    lastResyncAt = now;
+    return;
+  }
+
+  // Periodic resync. Cheap insurance against a client whose tab was suspended
+  // (its performance.now() kept running while its countdown didn't).
+  if (now - lastResyncAt > 30_000) {
+    lastResyncAt = now;
+    broadcast(MSG.ROUND, { match: matchState() });
+  }
+}, 1000);
+
 // Drop clients that stop talking (closed laptop lid, dead wifi).
 setInterval(() => {
   const now = Date.now();
@@ -405,6 +654,9 @@ httpServer.listen(PORT, HOST, () => {
   ------------------------
   Local:   http://localhost:${PORT}
   Network: http://${localIPv4() ?? 'your-ip'}:${PORT}
+
+  Map:     ${activeMap().name}  (${MAP_ORDER.length} in rotation: ${MAP_ORDER.join(', ')})
+  Rules:   first to ${RULES.scoreLimit} kills, or ${Math.round(RULES.roundMs / 60_000)} min
 
   Open two tabs (or two machines on the same wifi) to test multiplayer.
 `);

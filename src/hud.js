@@ -31,6 +31,14 @@ export class Hud {
       ammoName: $('ammo-name'),
       slots: $('slots'),
       scope: $('scope'),
+      matchMap: $('match-map'),
+      matchTagline: $('match-tagline'),
+      matchTimer: $('match-timer'),
+      matchGoal: $('match-goal'),
+      vote: $('vote'),
+      voteTitle: $('vote-title'),
+      voteList: $('vote-list'),
+      voteHint: $('vote-hint'),
     };
 
     this._hitmarkerTimer = null;
@@ -40,6 +48,8 @@ export class Hud {
     this._lastSlotKey = '';
     this._lastReloading = null;
     this._lastScoped = null;
+    this._lastClock = '';
+    this._lastVoteKey = '';
 
     this._buildSlots();
   }
@@ -210,6 +220,91 @@ export class Hud {
     while (this.el.killfeed.children.length > 5) {
       this.el.killfeed.firstChild.remove();
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Match: map name and round clock
+  // -------------------------------------------------------------------------
+
+  /** @param {{name:string,tagline:string}} map */
+  setMap(map) {
+    this.el.matchMap.textContent = map.name;
+    this.el.matchTagline.textContent = map.tagline;
+    // Force the clock to redraw: the phase text may not have changed but the
+    // row it lives in just did.
+    this._lastClock = '';
+  }
+
+  /**
+   * @param {'live'|'intermission'} phase
+   * @param {number} secondsLeft
+   * @param {number} scoreLimit
+   */
+  setRound(phase, secondsLeft, scoreLimit) {
+    const s = Math.max(0, Math.ceil(secondsLeft));
+    const clock = phase === 'intermission'
+      ? `NEXT MAP IN ${s}s`
+      : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    const goal = phase === 'intermission' ? '' : `first to ${scoreLimit}`;
+
+    const key = `${phase}|${clock}|${goal}`;
+    if (key === this._lastClock) return; // once per second, not once per frame
+    this._lastClock = key;
+
+    this.el.matchTimer.textContent = clock;
+    this.el.matchTimer.classList.toggle(
+      'urgent', phase === 'intermission' || (phase === 'live' && s <= 60),
+    );
+    this.el.matchGoal.textContent = goal;
+  }
+
+  // -------------------------------------------------------------------------
+  // Map vote
+  // -------------------------------------------------------------------------
+
+  /**
+   * @param {Object} v
+   * @param {boolean} v.open
+   * @param {'live'|'intermission'} v.phase
+   * @param {{id:string,name:string,blurb:string}[]} v.candidates
+   * @param {Record<string,number>} v.tally
+   * @param {number} v.needed votes required to switch mid-round
+   * @param {string|null} v.myVote
+   * @param {{name:string,kills:number}|null} v.winner
+   */
+  setVote(v) {
+    // Cheap change detection again — this can be called every frame.
+    const key = [
+      v.open, v.phase, v.myVote, v.needed, v.winner?.name,
+      v.candidates.map((c) => `${c.id}:${v.tally[c.id] ?? 0}`).join(','),
+    ].join('|');
+    if (key === this._lastVoteKey) return;
+    this._lastVoteKey = key;
+
+    this.el.vote.classList.toggle('show', v.open);
+    if (!v.open) return;
+
+    this.el.voteTitle.innerHTML = v.phase === 'intermission'
+      ? `ROUND OVER${v.winner ? ` — <span class="win">${escapeHtml(v.winner.name)}</span> WINS WITH ${v.winner.kills}` : ''} — VOTE NEXT MAP`
+      : 'VOTE NEXT MAP';
+
+    this.el.voteList.innerHTML = v.candidates.map((c, i) => {
+      const count = v.tally[c.id] ?? 0;
+      // During intermission a plurality wins, so "needed" is meaningless there.
+      const pct = v.phase === 'intermission'
+        ? Math.min(100, count * 40)
+        : Math.min(100, (count / Math.max(1, v.needed)) * 100);
+      return `<div class="vote-row${v.myVote === c.id ? ' mine' : ''}">
+        <div class="fill" style="width:${pct}%"></div>
+        <span class="k">${i + 1}</span>
+        <span class="nm">${escapeHtml(c.name)}<span class="bl">${escapeHtml(c.blurb)}</span></span>
+        <span class="ct">${count}${v.phase === 'live' ? `/${v.needed}` : ''}</span>
+      </div>`;
+    }).join('');
+
+    this.el.voteHint.textContent = v.phase === 'intermission'
+      ? 'press 1-3 to vote — most votes wins, ties go to rotation'
+      : `press 1-3 to vote — ${v.needed} vote${v.needed === 1 ? '' : 's'} switches map now · V to close`;
   }
 
   // -------------------------------------------------------------------------

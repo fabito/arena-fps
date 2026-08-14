@@ -16,7 +16,10 @@
 
 import * as THREE from 'three';
 
-import { MSG, FLAG, WEAPONS, WEAPON_ORDER, RESPAWN_MS } from './shared.js';
+import {
+  MSG, FLAG, WEAPONS, WEAPON_ORDER, RESPAWN_MS, MATCH,
+  getMap, DEFAULT_MAP_ID,
+} from './shared.js';
 import { createWorld } from './world.js';
 import { Input } from './input.js';
 import { Player } from './player.js';
@@ -51,7 +54,15 @@ renderer.toneMappingExposure = 1.05;
 // them, so we must drive clearing manually.
 renderer.autoClear = false;
 
-const { scene, colliders, hitMeshes } = createWorld();
+// The world can rebuild itself into a different map in place. `scene`,
+// `colliders` and `hitMeshes` keep their identity across a map change, which is
+// the only reason the player, weapon and projectile systems below can capture
+// them once at construction and never think about maps again.
+//
+// We boot on the default map so there's something to look at behind the menu;
+// the server tells us the real one in its INIT.
+const world = createWorld(getMap(DEFAULT_MAP_ID));
+const { scene, colliders, hitMeshes } = world;
 
 const BASE_FOV = 85;
 const camera = new THREE.PerspectiveCamera(BASE_FOV, innerWidth / innerHeight, 0.08, 400);
@@ -108,6 +119,26 @@ const state = {
   lastEmptyClickAt: 0,
   /** Smoothly animated FOV, so scoping isn't an instant snap. */
   fov: BASE_FOV,
+
+  /**
+   * Mirror of the server's match state. The server owns all of it; we only
+   * convert its `endsIn` duration into a local deadline so the countdown needs
+   * no clock synchronisation.
+   */
+  match: {
+    phase: 'live',
+    endsAt: 0,
+    scoreLimit: MATCH.scoreLimit,
+    /** @type {{id:string,name:string,tagline:string,blurb:string}[]} */
+    candidates: [],
+    tally: {},
+    needed: 1,
+    /** @type {string|null} */
+    myVote: null,
+    /** @type {{name:string,kills:number}|null} */
+    winner: null,
+    voteOpen: false,
+  },
 };
 
 /** Set the persistent net readout, remembering it so we can flash over it. */
@@ -230,6 +261,86 @@ input.onLockChange((locked, reason) => {
 });
 
 // ---------------------------------------------------------------------------
+// Maps and the round
+//
+// The server owns the active map: everyone has to be standing on the same
+// geometry at the same moment, and a client that chose its own would be shooting
+// at people who aren't where it thinks they are.
+// ---------------------------------------------------------------------------
+
+/** Rebuild the world into `mapId` and clear anything tied to the old level. */
+function loadMap(mapId) {
+  const map = getMap(mapId);
+  world.load(map);
+
+  // Tone mapping is part of the map's look, not a global constant — DUNES needs
+  // less exposure than SPIRE's night sky.
+  renderer.toneMappingExposure = map.theme.exposure;
+
+  // Decals and tracers are positioned against geometry that no longer exists,
+  // and a rocket in flight belongs to a level nobody is on any more.
+  weapon.clearWorldEffects();
+  projectiles.clearAll();
+
+  hud.setMap(map);
+  return map;
+}
+
+/**
+ * Apply a MatchState blob from the server. Sent whole rather than as separate
+ * fields so the map, the clock and the ballot can never disagree.
+ *
+ * @param {object} match
+ * @param {boolean} [forceReload] rebuild even if the map id is unchanged
+ */
+function applyMatch(match, forceReload = false) {
+  if (!match) return;
+  const m = state.match;
+
+  const changedMap = forceReload || world.mapId !== match.map;
+  const changedPhase = m.phase !== match.phase;
+
+  m.phase = match.phase;
+  // A duration, converted to a local deadline. No clock sync needed.
+  m.endsAt = performance.now() + match.endsIn;
+  m.scoreLimit = match.scoreLimit;
+  m.candidates = match.candidates ?? [];
+  m.tally = match.tally ?? {};
+  m.needed = match.needed ?? 1;
+
+  if (changedMap) loadMap(match.map);
+
+  if (changedPhase || changedMap) {
+    // A new round means a new ballot: our old vote is gone from the server's
+    // tally, so it must go from the UI too.
+    m.myVote = null;
+    // The intermission panel is not optional — that's the whole intermission.
+    m.voteOpen = match.phase === 'intermission';
+    if (match.phase === 'live') m.winner = null;
+  }
+}
+
+function castVote(index) {
+  const candidate = state.match.candidates[index];
+  if (!candidate) return false;
+  state.match.myVote = candidate.id;
+  net.send(MSG.VOTE, { map: candidate.id });
+  audio.uiClick();
+  return true;
+}
+
+function toggleVotePanel() {
+  if (!state.started) return;
+  // During the intermission the panel stays up: closing it would hide the only
+  // thing happening.
+  if (state.match.phase === 'intermission') return;
+  state.match.voteOpen = !state.match.voteOpen;
+  audio.uiClick();
+}
+
+input.onGlobalPress('KeyV', toggleVotePanel);
+
+// ---------------------------------------------------------------------------
 // Network handlers
 // ---------------------------------------------------------------------------
 
@@ -237,6 +348,10 @@ net.on(MSG.INIT, (msg) => {
   state.myId = msg.id;
   state.myName = msg.you.name;
   roster.set(msg.you.id, { id: msg.you.id, name: msg.you.name, color: msg.you.color });
+
+  // Do this BEFORE placing the player: the spawn we were given is a position on
+  // the server's map, which may not be the one we booted with.
+  applyMatch(msg.match);
 
   player.respawn(msg.you.pos, msg.you.yaw);
   weapon.resetForSpawn();
@@ -369,6 +484,49 @@ net.on(MSG.SPAWNED, (msg) => {
   }
 });
 
+// --- map changes ----------------------------------------------------------
+// Sent when a round starts on a new map: rebuild the level, then place everyone
+// on the spawn the server assigned them. Scores were reset server-side and
+// arrive in the SCORES that follows.
+net.on(MSG.MAP, (msg) => {
+  applyMatch(msg.match, true);
+
+  for (const [id, x, y, z, yaw] of msg.players ?? []) {
+    if (id === state.myId) {
+      player.respawn([x, y, z], yaw);
+      weapon.resetForSpawn();
+      projectiles.clearMine(state.myId);
+      hud.setHealth(player.health);
+      hud.hideDeath();
+      state.killerId = null;
+      state.lastFootstepAt = player.groundDistance;
+      // We may have been dead, which released the cursor.
+      if (!input.locked) input.requestLock();
+      continue;
+    }
+    const remote = remotes.get(id);
+    if (remote) {
+      remote.dead = false;
+      remote.group.visible = true;
+      remote.snapTo([x, y, z], yaw);
+    }
+  }
+
+  audio.respawn();
+});
+
+// Phase change (round over / back to live) or a periodic resync.
+net.on(MSG.ROUND, (msg) => {
+  if (msg.winner !== undefined) state.match.winner = msg.winner;
+  applyMatch(msg.match);
+  if (msg.match?.phase === 'intermission') audio.notify(true);
+});
+
+net.on(MSG.VOTES, (msg) => {
+  state.match.tally = msg.tally ?? {};
+  state.match.needed = msg.needed ?? state.match.needed;
+});
+
 net.on(MSG.SCORES, (msg) => {
   state.scores = msg.scores;
   for (const s of msg.scores) {
@@ -414,11 +572,26 @@ input.onPress('KeyM', () => {
   flashNetInfo(muted ? 'sound off' : 'sound on');
 });
 
-// --- weapon selection -----------------------------------------------------
+// --- weapon selection, and the vote panel's double duty --------------------
+//
+// The number row does two jobs, so it is registered ONCE as a global key and
+// dispatched here. Two reasons it can't be two separate handlers:
+//
+//   * global keys are handled before the pointer-lock check and return early,
+//     so registering Digit1 globally for votes would kill weapon slot 1
+//     entirely
+//   * the vote panel has to work while the cursor is free, which is exactly
+//     when ordinary (lock-gated) key handlers don't run
+//
+// Digits above the number of candidates fall through to weapon switching, so
+// with a 3-map ballot open, 4/5/6 still change weapon.
 for (const id of WEAPON_ORDER) {
   const slot = WEAPONS[id].slot;
-  input.onPress(`Digit${slot}`, () => {
-    if (!player.dead && weapon.switchTo(id)) audio.weaponSwitch();
+  input.onGlobalPress(`Digit${slot}`, () => {
+    if (!state.started) return;
+    if (state.match.voteOpen && castVote(slot - 1)) return;
+    if (!input.locked || player.dead) return;
+    if (weapon.switchTo(id)) audio.weaponSwitch();
   });
 }
 
@@ -620,6 +793,20 @@ function frame() {
   hud.setSlots(weapon.currentId, weapon.ammo);
   hud.setScoped(weapon.scoped);
 
+  // --- round clock and ballot ----------------------------------------------
+  // Counted down locally from the deadline the server handed us; both calls
+  // change-detect internally, so this is a no-op on most frames.
+  hud.setRound(state.match.phase, (state.match.endsAt - now) / 1000, state.match.scoreLimit);
+  hud.setVote({
+    open: state.match.voteOpen,
+    phase: state.match.phase,
+    candidates: state.match.candidates,
+    tally: state.match.tally,
+    needed: state.match.needed,
+    myVote: state.match.myVote,
+    winner: state.match.winner,
+  });
+
   render();
 }
 
@@ -661,5 +848,9 @@ requestAnimationFrame(frame);
 const r2 = (n) => Math.round(n * 100) / 100;
 
 Object.assign(globalThis, {
-  THREE, scene, player, weapon, net, remotes, roster, state, audio, hud, projectiles,
+  THREE, renderer, scene, world, player, weapon, net, remotes, roster, state,
+  audio, hud, projectiles,
+  // Preview any map locally without the server: loadMap('spire'). Everyone else
+  // still sees you on the real one, so it's a look, not a cheat.
+  loadMap,
 });

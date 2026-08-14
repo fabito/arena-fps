@@ -505,6 +505,24 @@ export class Loadout {
     }
   }
 
+  /**
+   * Drop every tracer and bullet decal.
+   *
+   * Called on a map change: decals are positioned in world space against
+   * geometry that no longer exists, so without this you get bullet holes
+   * hanging in mid-air over the new level.
+   */
+  clearWorldEffects() {
+    for (const list of [this._tracers, this._impacts]) {
+      for (const item of list) {
+        this.scene.remove(item.mesh);
+        item.mesh.geometry.dispose();
+        item.mesh.material.dispose();
+      }
+      list.length = 0;
+    }
+  }
+
   _updateImpacts(dt) {
     for (let i = this._impacts.length - 1; i >= 0; i--) {
       const d = this._impacts[i];

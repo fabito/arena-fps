@@ -1,11 +1,14 @@
 # Arena FPS
 
 A browser multiplayer first-person shooter. Free-for-all deathmatch, WASD +
-mouse look, hitscan rifle, respawns and a live scoreboard.
+mouse look, hitscan rifle, respawns, a live scoreboard, and four maps in
+rotation with an in-game vote.
 
 ![screenshot](shots/screenshot.png)
 
 ![sniper scope](shots/weapons-scope.png)
+
+![spire](shots/map-spire.png)
 
 Built with **plain JavaScript modules and no build step**. Three.js is loaded
 straight from a CDN via an importmap, so every file in `src/` is the code that
@@ -16,11 +19,15 @@ actually runs in the browser — no bundler, no transpiler, no source maps.
 ```bash
 npm install     # one dependency: ws
 npm start       # or: npm run dev  (restarts on file change)
+npm run validate  # sanity-check the map data (no browser needed)
 ```
 
 Open <http://localhost:3000>. To test multiplayer, open a second tab — or use
 the "Network" URL the server prints to play from another machine on the same
 wifi.
+
+Press <kbd>V</kbd> in game to vote for the next map. Alone on the server your
+vote is a majority, so it switches straight away.
 
 ## What's implemented
 
@@ -37,6 +44,10 @@ wifi.
   damage, knockback, self-damage and rocket jumping
 - **Damage model** — headshots via a separate head mesh, shotgun pellets
   aggregated into one damage message per victim
+- **Four maps** — ARENA (open), FOUNDRY (close quarters), SPIRE (vertical),
+  DUNES (long range); each owns its own geometry, spawns and lighting
+- **Rotation + voting** — rounds end on a score or time limit, then everyone
+  votes on the next map; a mid-round majority switches immediately (`V`)
 - **Netcode** — 20Hz snapshots, remote players interpolated 100ms in the past
 - **Match flow** — FFA scoring, kill feed, server-owned 3s respawn timer
 - **HUD** — health, ammo, scoreboard, hit markers, damage vignette
@@ -47,10 +58,17 @@ wifi.
 
 ```
 index.html      importmap + HUD markup + all CSS
-server.js       static file server + WebSocket relay (one port)
+server.js       static file server + WebSocket relay + round/map ownership
 src/
-  shared.js     constants and map data used by BOTH client and server
-  world.js      builds the arena from shared.js, returns collision boxes
+  shared.js     constants used by BOTH client and server; re-exports maps/
+  maps/
+    common.js   the authoring vocabulary: box, wallX/Z, stairs, quad, defineMap
+    arena.js    \
+    foundry.js   |  one module per map: geometry, spawns, lighting theme
+    spire.js     |
+    dunes.js    /
+    index.js    the registry: MAPS, MAP_ORDER, ballots, spawn picking
+  world.js      builds a map into meshes + colliders, and rebuilds on change
   input.js      keyboard, mouse, pointer lock
   player.js     your movement, collision, camera
   weapon.js     firing, hitscan raycast, first-person view model
@@ -60,6 +78,9 @@ src/
   audio.js      all sound, synthesised at runtime (no audio files)
   main.js       wiring + the frame loop
   assets.js     glTF loader — the swap-in point for real 3D models
+tools/
+  validate-maps.js   static checks on map data (npm run validate)
+  test-rotation.js   drives a live server with two scripted clients
 ```
 
 Read them in that order; `shared.js` first and `main.js` last.
@@ -160,17 +181,136 @@ jump onto or route around:
 | 2.5m+ walls, pillars | never |
 
 Jump apex is `v²/(2g)` = **1.80m**, and that single number decides the table
-above. Change `jumpVelocity` or `gravity` and you silently change which map
-geometry is mountable, so re-check it afterwards. Likewise, every stair rise must
-stay under `stepHeight` — a rise even slightly over turns a staircase into a
-wall.
+above — on every map, not just this one. Change `jumpVelocity` or `gravity` and
+you silently change which geometry is mountable across all four levels, so
+re-check them afterwards. `npm run validate` asserts the apex still matches the
+value the maps were designed against, so at least it can't drift unnoticed.
 
-### The map is data
+Likewise, every stair rise must stay under `stepHeight` — a rise even slightly
+over turns a staircase into a wall. That's why `stairs()` generates them and
+throws if you ask for a rise it can't walk.
 
-`OBSTACLES` in `src/shared.js` is a list of boxes. `world.js` turns each one
-into both a mesh and a collider, so editing that array is all it takes to change
-the level — and because the server imports the same file, it can eventually
-validate movement against the same geometry the client draws.
+The same reasoning is what makes SPIRE's heights legal: the ziggurat steps 1.5m
+per tier (one jump), the 3.0m towers are unreachable without their staircases,
+and the bridges are flush with the tower tops so you walk across the seam
+instead of catching on it.
+
+## Maps
+
+| | Size | Character | Why it plays differently |
+| --- | --- | --- | --- |
+| ARENA | 60m | Open ground, one high ground | The baseline fight |
+| FOUNDRY | 44m | Nine rooms, three doorways each | Everything is inside 15m, so the shotgun and SMG rule and the sniper is a liability |
+| SPIRE | 56m | Ziggurat + towers + bridges | Three standable heights (0 / 3.0 / 4.5); falling is a real cost |
+| DUNES | 76m | Wide and sparse, two rock towers | The sniper's lack of range falloff finally matters; the SMG is dead weight |
+
+![foundry](shots/map-foundry.png)
+
+A map is **pure data**: a list of boxes, a list of spawn points, and a lighting
+theme. No three.js, no DOM, nothing imported from the game. That is what lets
+the server load the same file the client renders — it picks the map, assigns
+spawns from it, and could eventually validate movement against the same
+geometry the client draws.
+
+```js
+// src/maps/yours.js
+import { defineMap, box, stairs, wallZ, quad } from './common.js';
+
+export default defineMap({
+  id: 'yours', name: 'YOURS', tagline: 'SOMETHING',
+  arena: { size: 50, wallHeight: 8, wallThickness: 1 },
+  obstacles: [
+    box(0, 0, 0, 10, 1.5, 10, 'platform'),   // y is the BOTTOM; w/h/d are full extents
+    ...stairs('z', 0, 5, 1, { width: 4 }),   // generated, so no rise can exceed stepHeight
+    ...quad(15, 0, 15, 2, 2, 2, 'crate'),    // mirrored into all four quadrants
+  ],
+  spawnPoints: [[-20, 0, -20], [20, 0, 20], /* ... */],
+  theme: { sky: 0x102030, fog: { near: 30, far: 90 } },
+});
+```
+
+Add it to `MAPS` and `MAP_ORDER` in `src/maps/index.js` and you're done — no
+other file needs to know it exists. Then run `npm run validate`.
+
+### Prefer the generators to hand-typed boxes
+
+`stairs()` exists because hand-typed staircases are exactly where one rise
+creeps over `PLAYER.stepHeight` and the staircase silently becomes a wall.
+`wallX`/`wallZ` take a span rather than a centre and a width, because a wall
+with doorways is naturally described as the segments you keep. `quad()` mirrors
+into four quadrants, which is most of what symmetric map building is.
+
+### Themes belong to maps
+
+Sky, fog distances, floor colour, both lights, tone mapping exposure and
+per-kind material overrides all live in the map's `theme`. Two maps that look
+identical are two maps nobody can tell apart, and fog range is a *gameplay*
+lever: FOUNDRY pulls it in to 22-62m so you cannot see across the level, DUNES
+pushes it out to 70-190m because a map about sightlines cannot have its
+sightlines hidden.
+
+### Rebuilding the world without re-wiring the game
+
+`world.js` is a `World` that can `load()` a different map at runtime. The one
+rule it has to obey: **`scene`, `colliders` and `hitMeshes` keep their object
+identity across a load.** `player.js`, `weapon.js` and `projectiles.js` all
+capture those references when they're constructed, so `load()` empties and
+refills the arrays in place. Return fresh arrays instead and every subsystem
+keeps colliding against a level nobody is playing — the player walking through
+walls while bullets stop in mid-air.
+
+Two things must also be cleaned up on a map change, both easy to forget:
+
+- **Bullet decals and tracers** (`weapon.clearWorldEffects()`), which are
+  positioned in world space against geometry that no longer exists — without
+  this you get bullet holes hanging in the air over the new level.
+- **Geometries and materials** (`World._teardown()`). They hold WebGL buffers
+  and are *not* garbage collected; you have to `dispose()` them by hand. Cycling
+  all four maps and returning to ARENA gets you back to exactly the same
+  geometry count, which is how you know this works.
+
+## Rounds, rotation and voting
+
+The server owns the active map, the clock and the ballot. It has to: everyone
+must be standing on the same geometry at the same moment, and a client that
+chose its own map would be shooting at people who aren't where it thinks.
+
+A round ends when someone reaches the score limit or the clock runs out. Then a
+15s intermission opens a three-map ballot; the plurality wins and ties fall
+through to rotation order, so a server where nobody votes still cycles. Mid
+round, `V` opens the same ballot as a **rock the vote**: a majority of everyone
+connected switches map immediately. Alone on a server that majority is one, which
+is exactly what you want while testing.
+
+![the ballot](shots/map-vote.png)
+
+Tuning is per-server, no code edit needed:
+
+```bash
+MAP=spire SCORE_LIMIT=15 ROUND_MINUTES=5 npm start
+INTERMISSION_SECONDS=3 npm start   # mostly for exercising rotation quickly
+```
+
+Three details worth keeping if you touch this:
+
+**The match state travels as one blob.** `matchState()` sends phase, map, clock,
+ballot and tally together, so a client can never end up with a new map and a
+stale ballot.
+
+**`endsIn` is a duration, not a timestamp.** Durations need no clock
+synchronisation between machines; the client adds it to its own
+`performance.now()`. Send an absolute time and every countdown is wrong by the
+clock skew between the two computers.
+
+**Pending respawn timers capture the round they belong to.** A player who died
+200ms before a map change has a 3s `setTimeout` in flight. Without the
+`roundSerial` check it fires on the new map and drags them back to the *old*
+map's spawn point.
+
+The clock also freezes while nobody is connected, so an idle server doesn't
+churn through the rotation with no one watching.
+
+![intermission](shots/map-intermission.png)
 
 ### Two render passes
 
@@ -237,7 +377,8 @@ already rejects self-damage, unknown targets, damage above the weapon maximum,
 shots beyond weapon range, and shots faster than the fire rate. The remaining
 steps, in rough order of value:
 
-1. Raycast server-side against `OBSTACLES` to verify line of sight
+1. Raycast server-side against the active map's `obstacles` to verify line of
+   sight (the server already imports the same map data the client renders)
 2. Keep a ring buffer of past positions and rewind to the shot time (lag
    compensation) so the server can check what the shooter could actually see
 3. Move health onto the server
@@ -268,6 +409,9 @@ CC0 sources that need no attribution: [Kenney](https://kenney.nl/assets),
 
 ## Ideas for next
 
+- Per-map weapon sets — DUNES wants the sniper, FOUNDRY wants it gone. The
+  weapons table and the maps are both data; nothing stands in the way
+- Map-specific spawn logic for team modes (the ballot and rotation already work)
 - Weapon pickups on the map instead of spawning with everything
 - A volume slider in the menu (the plumbing is there: `audio.setVolume`)
 - Reverb — a ConvolverNode with a synthesised impulse response would make the
@@ -281,11 +425,61 @@ CC0 sources that need no attribution: [Kenney](https://kenney.nl/assets),
 
 ## Testing notes
 
+There are two scripts. Neither needs a browser:
+
+```bash
+npm run validate                     # static checks on all map data
+
+INTERMISSION_SECONDS=3 SCORE_LIMIT=2 PORT=3111 node server.js &
+node tools/test-rotation.js 3111     # two scripted clients drive a live server
+```
+
+`validate-maps.js` exists because map data is the one part of this codebase that
+is trivially testable outside a browser — it's pure JS with no three.js in it. It
+checks that no spawn point is inside geometry (you'd spawn stuck, and shooting
+your way out is not an option), that nothing pokes outside the boundary walls,
+that every platform is reachable, that no surface has less than 1.8m of headroom,
+and that the constants `maps/common.js` duplicates to stay import-cycle-free
+still match `shared.js`.
+
+**The headroom check found a real bug.** SPIRE's tower staircases originally ran
+directly under its bridges, so your head hit the slab at the fourth step and the
+towers — and therefore the whole 3.0m ring — were unreachable. Every box was
+individually fine; the bug was the 0.9m gap between two of them. It's checked by
+sampling the surface rather than comparing box overlaps, because a staircase is a
+run of 0.6m-deep boxes: no single step overlaps the slab above it by enough to
+look significant, while the run as a whole is completely blocked. Ask "can you
+stand at this point", not "do these two boxes overlap a lot".
+
+`test-rotation.js` asserts the round flow against a real server: INIT carries a
+map, a ballot never offers the map already being played, one vote out of two does
+nothing, a vote for a map not on the ballot is ignored, a majority switches
+immediately, everyone gets a distinct spawn, the score limit ends the round and
+names a winner, the intermission resolves the plurality, scores reset, and a
+disconnect lowers the threshold enough to pass a vote that was one short.
+
 Verified via the Chrome DevTools Protocol against a live server: module loading,
 25 colliders built, WebSocket handshake, 20-snapshot interpolation buffers,
 remote avatar rendering and nameplates, hitscan damage (22 body / 44 head),
 walls blocking shots, server-side rejection of self-damage and unknown targets,
 and the full damage → death → score → respawn cycle between two clients.
+
+Map switching was verified the same way. Cycling FOUNDRY → SPIRE → DUNES → ARENA
+→ FOUNDRY keeps `scene`, `colliders` and `hitMeshes` identical objects on every
+load, builds the right collider count each time (obstacles + 4 boundary walls),
+clears in-flight projectiles and stale decals, and returns to *exactly* the boot
+geometry count when it comes back to ARENA — which is the only real proof the
+disposal isn't leaking VRAM. The new geometry was then walked: FOUNDRY's centre
+stairs reach 1.5, its catwalks take one jump, SPIRE's tower stairs reach 3.0 and
+continue flush onto a bridge, its ziggurat jumps 1.5 → 3.0 → 4.5, DUNES' mesa
+walks to 1.5 and jumps to 3.0 — while 3m towers and 2.5m boulders correctly
+refuse to be climbed from the ground. Every spawn on every map can be walked out
+of in at least one direction (worst case 5.3m of clearance in 0.8s).
+
+The vote UI was driven with synthetic keyboard events rather than by poking
+state, so the real handlers ran: `V` opens the ballot, `1`-`3` cast, the tally and
+threshold arrive from the server, a second player agreeing flips the map for
+both, and the intermission announces the winner and resets the scoreboard.
 
 The audio was verified by rendering each sound through an `OfflineAudioContext`
 and measuring peak level and clipping — which is why `unlock()` accepts an
@@ -308,7 +502,9 @@ RPM, rocket flight speed and detonation, grenade arc/bounce/fuse timing (2427ms
 against a 2400ms fuse), splash damage with knockback, rocket jumping (46
 self-damage, 8.5m/s launch), and line-of-sight blocking through walls.
 
-There are no automated tests. That's the most obvious gap, and the collision
-checks above are the clearest candidate — they're just "put the player here, hold
-a key, assert the height", and they'd have caught the wall-climbing bug
-immediately. `shared.js` and the offline audio measurement are equally testable.
+The remaining gap is the collision and weapon work above, which is still driven
+by hand through devtools rather than by a script. It's the clearest candidate to
+automate next — it's just "put the player here, hold a key, assert the height",
+and it would have caught the wall-climbing bug immediately. The offline audio
+measurement is equally testable. The two scripts that do exist are the pattern to
+follow: one that needs nothing but `node`, one that talks to a real server.

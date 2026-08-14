@@ -378,6 +378,27 @@ export class ProjectileSystem {
     }
   }
 
+  /**
+   * Remove every projectile and blast effect, everyone's.
+   *
+   * Used on a map change: a rocket mid-flight belongs to a level that no longer
+   * exists, and its owner is about to be teleported somewhere else anyway.
+   */
+  clearAll() {
+    for (const proj of this.live.values()) {
+      this.scene.remove(proj.mesh);
+      disposeTree(proj.mesh);
+    }
+    this.live.clear();
+
+    for (const e of this.effects) {
+      this.scene.remove(e.shell);
+      this.scene.remove(e.light);
+      e.shell.material.dispose();
+    }
+    this.effects.length = 0;
+  }
+
   /** Remove everything, e.g. on respawn. */
   clearMine(ownerId) {
     for (const proj of [...this.live.values()]) {

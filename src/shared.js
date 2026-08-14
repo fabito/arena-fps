@@ -8,7 +8,9 @@
 // map layout, damage numbers, network message names, tick rates.
 // ---------------------------------------------------------------------------
 
-export const PROTOCOL_VERSION = 1;
+// Bump this whenever the wire format changes; the server refuses mismatched
+// clients so nobody plays half a protocol. v2 added maps, rounds and voting.
+export const PROTOCOL_VERSION = 2;
 
 /** How often clients push their state, and the server rebroadcasts snapshots. */
 export const TICK_HZ = 20;
@@ -216,10 +218,24 @@ export const MAX_WEAPON_RANGE = Math.max(
 
 export const RESPAWN_MS = 3000;
 
-export const ARENA = {
-  size: 60, // spans -30..30 on X and Z
-  wallHeight: 8,
-  wallThickness: 1,
+// ---------------------------------------------------------------------------
+// Match flow
+//
+// A round ends when someone hits the score limit or the clock runs out,
+// whichever comes first. Then there's an intermission where everyone votes on
+// the next map. The SERVER owns all of this — see server.js — because everyone
+// must be playing the same geometry at the same time.
+// ---------------------------------------------------------------------------
+
+export const MATCH = {
+  /** Kills that end a round. */
+  scoreLimit: 25,
+  /** Hard time limit, so an empty or stalemated round still rotates. */
+  roundMs: 10 * 60_000,
+  /** Voting window between rounds. */
+  intermissionMs: 15_000,
+  /** How many maps appear on the ballot. */
+  voteOptions: 3,
 };
 
 /** Player colours, assigned round-robin by the server. */
@@ -229,73 +245,22 @@ export const COLORS = [
 ];
 
 // ---------------------------------------------------------------------------
-// Map layout
+// Maps
 //
-// Data-driven so the server could later validate movement against the same
-// geometry the client renders. `y` is the BOTTOM of the box; w/h/d are full
-// extents (not half-extents).
+// Map geometry lives in src/maps/, one module per map, and is re-exported here
+// so both runtimes keep importing a single shared module. A map is pure data:
+// boxes, spawn points and a lighting theme. `world.js` turns it into meshes and
+// colliders; the server only needs the spawns.
+//
+// There is no longer any single global OBSTACLES / ARENA — whatever you're
+// doing, do it against `map.obstacles` and `map.arena` for the ACTIVE map, or
+// you'll be colliding against a level nobody is playing.
 // ---------------------------------------------------------------------------
 
-const box = (x, y, z, w, h, d, kind = 'concrete') => ({ x, y, z, w, h, d, kind });
-
-export const OBSTACLES = [
-  // --- central raised platform, the contested high ground ---
-  box(0, 0, 0, 14, 1.5, 14, 'platform'),
-
-  // Stairs up to it from +Z and -Z.
-  //
-  // Five 0.3 rises reach the 1.5 platform, every one of them within
-  // PLAYER.stepHeight so you can walk up without jumping. If you change
-  // stepHeight, re-check these: a rise even slightly over the limit turns the
-  // staircase into a wall.
-  box(0, 0, 7.3, 6, 1.2, 0.6),
-  box(0, 0, 7.9, 6, 0.9, 0.6),
-  box(0, 0, 8.5, 6, 0.6, 0.6),
-  box(0, 0, 9.1, 6, 0.3, 0.6),
-  box(0, 0, -7.3, 6, 1.2, 0.6),
-  box(0, 0, -7.9, 6, 0.9, 0.6),
-  box(0, 0, -8.5, 6, 0.6, 0.6),
-  box(0, 0, -9.1, 6, 0.3, 0.6),
-
-  // --- corner pillars: sightline breakers ---
-  box(-20, 0, -20, 3, 5, 3, 'pillar'),
-  box(20, 0, -20, 3, 5, 3, 'pillar'),
-  box(-20, 0, 20, 3, 5, 3, 'pillar'),
-  box(20, 0, 20, 3, 5, 3, 'pillar'),
-
-  // --- long cover walls flanking the middle ---
-  box(-14, 0, 0, 1, 2.5, 14, 'wall'),
-  box(14, 0, 0, 1, 2.5, 14, 'wall'),
-
-  // --- crates, some stacked to make jumpable routes ---
-  box(-8, 0, -18, 2, 2, 2, 'crate'),
-  box(-6, 0, -18, 2, 2, 2, 'crate'),
-  box(-7, 2, -18, 2, 2, 2, 'crate'),
-  box(9, 0, 17, 2, 2, 2, 'crate'),
-  box(11, 0, 17, 2, 2, 2, 'crate'),
-  box(10, 2, 17, 2, 2, 2, 'crate'),
-  box(-22, 0, 4, 2, 2, 2, 'crate'),
-  box(22, 0, -4, 2, 2, 2, 'crate'),
-  box(0, 0, 22, 4, 1, 4, 'crate'),
-  box(0, 0, -22, 4, 1, 4, 'crate'),
-];
-
-/** Feet positions. Yaw is derived so you always spawn looking at the middle. */
-const SPAWN_POINTS = [
-  [-25, 0, -25], [25, 0, -25], [-25, 0, 25], [25, 0, 25],
-  [0, 0, -26], [0, 0, 26], [-26, 0, 0], [26, 0, 0],
-];
-
-export const SPAWNS = SPAWN_POINTS.map((p) => ({
-  pos: p,
-  // In three.js, yaw 0 looks down -Z. Facing the origin from (x,z) means
-  // direction (-x,-z), which solves to yaw = atan2(x, z).
-  yaw: Math.atan2(p[0], p[2]),
-}));
-
-export function randomSpawn() {
-  return SPAWNS[(Math.random() * SPAWNS.length) | 0];
-}
+export {
+  MAPS, MAP_ORDER, DEFAULT_MAP_ID, isMapId, getMap, nextMapId,
+  voteCandidates, pickSpawn, assignSpawns,
+} from './maps/index.js';
 
 // ---------------------------------------------------------------------------
 // Network message types
@@ -318,8 +283,14 @@ export const MSG = {
   PROJECTILE: 'proj',     // { pid, type, o:[x,y,z], v:[x,y,z], by }
   EXPLOSION: 'boom',      // { pid, p:[x,y,z], type, by }
 
+  // Round / map flow. The server owns the active map and the clock.
+  MAP: 'map',             // { match, players: [[id,x,y,z,yaw], ...] } load + respawn
+  ROUND: 'round',         // { match, winner?:{name,kills} } phase change or resync
+  VOTES: 'votes',         // { tally: {mapId:count}, needed }
+
   // client -> server
   HELLO: 'hello',         // { name, protocol }
+  VOTE: 'vote',           // { map } vote for the next map
   PING: 'ping',           // {} keepalive; the server only needs the traffic
   STATE: 'state',         // { p:[x,y,z], y:yaw, pt:pitch, f:flags, w:slot }
   SHOOT: 'shoot',         // { from:[x,y,z], tos:[[x,y,z],...], w }
@@ -327,6 +298,24 @@ export const MSG = {
   DIED: 'died',           // { by, headshot }
   RESPAWN: 'respawn',     // {}
 };
+
+/**
+ * Everything a client needs to draw the match state, sent as one blob so there
+ * is no way for the map, the clock and the ballot to disagree.
+ *
+ * `endsIn` is a DURATION, not a timestamp, on purpose: durations need no clock
+ * synchronisation between machines, and the client just adds it to its own
+ * `performance.now()`.
+ *
+ * @typedef {Object} MatchState
+ * @property {'live'|'intermission'} phase
+ * @property {string} map            active map id
+ * @property {number} endsIn         ms until the phase ends
+ * @property {number} scoreLimit
+ * @property {{id:string,name:string,tagline:string,blurb:string}[]} candidates
+ * @property {Record<string, number>} tally  votes per map id
+ * @property {number} needed         votes to switch map immediately
+ */
 
 /** Bitfield packed into snapshot `flags`. */
 export const FLAG = {

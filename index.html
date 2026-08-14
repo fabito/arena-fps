@@ -146,6 +146,58 @@
   .score-k { font-weight: 700; min-width: 20px; text-align: right; }
   .score-d { opacity: .45; min-width: 20px; text-align: right; }
 
+  /* ---------------- top-centre: map + round clock ---------------- */
+  #matchinfo {
+    position: absolute; left: 50%; top: 14px; transform: translateX(-50%);
+    display: flex; gap: 10px; align-items: baseline;
+    font-size: 11px; letter-spacing: .18em;
+    background: rgba(8,12,17,.5); border: 1px solid rgba(255,255,255,.07);
+    border-radius: 5px; padding: 5px 12px;
+    white-space: nowrap;
+  }
+  #match-map { font-weight: 700; color: var(--accent); }
+  #match-tagline { opacity: .4; }
+  #match-timer { font-variant-numeric: tabular-nums; opacity: .8; }
+  /* Last minute of the round: the clock is now information you act on. */
+  #match-timer.urgent { color: var(--danger); opacity: 1; }
+  #match-goal { opacity: .35; }
+
+  /* ---------------- centre-bottom: map vote ---------------- */
+  /* Above the death overlay on purpose: being dead is exactly when you have
+     time to vote. */
+  #vote {
+    position: absolute; left: 50%; bottom: 92px; transform: translateX(-50%);
+    z-index: 3; display: none; width: min(420px, calc(100vw - 40px));
+    background: rgba(8,12,17,.72); backdrop-filter: blur(6px);
+    border: 1px solid rgba(255,255,255,.1); border-radius: 7px;
+    padding: 11px 13px;
+  }
+  #vote.show { display: block; }
+  #vote-title {
+    font-size: 10px; letter-spacing: .2em; opacity: .5; margin-bottom: 9px;
+  }
+  #vote-title .win { color: var(--accent); opacity: 1; }
+  .vote-row {
+    position: relative; overflow: hidden;
+    display: grid; grid-template-columns: 16px 1fr auto;
+    gap: 9px; align-items: baseline;
+    padding: 5px 7px; border-radius: 4px; margin-bottom: 3px;
+    background: rgba(255,255,255,.04);
+  }
+  .vote-row.mine { background: rgba(76,201,240,.16); }
+  /* Tally as a background fill rather than a separate bar: one element, and it
+     reads at a glance while you're being shot at. */
+  .vote-row .fill {
+    position: absolute; inset: 0 auto 0 0; width: 0;
+    background: rgba(76,201,240,.18); transition: width 160ms ease-out;
+  }
+  .vote-row > * { position: relative; }
+  .vote-row .k { opacity: .45; font-size: 10px; }
+  .vote-row .nm { font-weight: 700; font-size: 12px; }
+  .vote-row .bl { opacity: .45; font-size: 11px; font-weight: 400; margin-left: 8px; }
+  .vote-row .ct { font-size: 11px; opacity: .6; font-variant-numeric: tabular-nums; }
+  #vote-hint { font-size: 10px; letter-spacing: .12em; opacity: .35; margin-top: 7px; }
+
   /* ---------------- top-left: connection / ping ---------------- */
   #netinfo {
     position: absolute; left: 20px; top: 18px;
@@ -178,7 +230,7 @@
   #scope.show { display: block; }
 
   /* Readouts sit above the scope overlay. */
-  #netinfo, #scores, #killfeed, #vitals, #ammo, #slots { z-index: 2; }
+  #netinfo, #scores, #killfeed, #vitals, #ammo, #slots, #matchinfo { z-index: 2; }
   #scope .lens {
     position: absolute; inset: 0;
     background: radial-gradient(circle at 50% 50%,
@@ -317,8 +369,21 @@
   </div>
   <div id="hitmarker"><span></span><span></span></div>
 
+  <div id="matchinfo">
+    <span id="match-map">ARENA</span>
+    <span id="match-tagline">OPEN GROUND</span>
+    <span id="match-timer">--:--</span>
+    <span id="match-goal"></span>
+  </div>
+
   <div id="scores"><h3>DEATHMATCH</h3><div id="score-rows"></div></div>
   <div id="killfeed"></div>
+
+  <div id="vote">
+    <div id="vote-title">VOTE NEXT MAP</div>
+    <div id="vote-list"></div>
+    <div id="vote-hint"></div>
+  </div>
 
   <div id="vitals">
     <div id="health-num">100</div>
@@ -389,6 +454,7 @@
       <div><kbd>Wheel</kbd></div><div>cycle weapons</div>
       <div><kbd>Q</kbd></div><div>last weapon</div>
       <div><kbd>R</kbd></div><div>reload</div>
+      <div><kbd>V</kbd></div><div>vote for the next map</div>
       <div><kbd>M</kbd></div><div>mute sound</div>
       <div><kbd>`</kbd> or <kbd>L</kbd></div><div>toggle cursor lock</div>
       <div><kbd>Esc</kbd></div><div>release mouse</div>
