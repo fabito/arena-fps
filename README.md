@@ -29,6 +29,66 @@ wifi.
 Press <kbd>V</kbd> in game to vote for the next map. Alone on the server your
 vote is a majority, so it switches straight away.
 
+### Hosting it: compose, one service each
+
+`npm start` dies with your ssh session. For a box that should keep serving,
+there are two services — the game, and a Cloudflare tunnel in front of it:
+
+```bash
+cp .env.example .env      # paste your tunnel token
+docker compose up -d      # npm run up
+docker compose logs -f    # npm run logs
+docker compose down
+```
+
+The token comes from the environment, so it lives in `.env` (gitignored) and
+never in the image, the compose file or your shell history. Compose picks up
+`./.env` automatically; `docker compose --env-file /run/secrets/arena.env up -d`
+works too, and there's a commented `secrets:` block in `docker-compose.yml` if
+you'd rather use `TUNNEL_TOKEN_FILE` and keep it out of `docker inspect`.
+
+**Point the tunnel's public hostname at `http://arena:3000`** — not
+`localhost`. `arena` is the compose service name, resolved by compose's DNS on
+the shared network. That's the one thing people get wrong here.
+
+Just the game, no tunnel (LAN play):
+
+```bash
+docker compose up -d arena   # npm run up:lan
+```
+
+Leave `CLOUDFLARED_TUNNEL_TOKEN` empty for that, but do keep the line in
+`.env`: compose interpolates the whole file before it works out which services
+you asked for, so naming one service can't dodge a missing variable. An unset
+token is a config error that tells you this; an empty one is allowed.
+
+Why split it in two:
+
+- Each side has its own restart loop and its own logs. `docker compose logs
+  cloudflared` is just the tunnel, and a flapping connector doesn't take the
+  game down with it — players keep playing while it reconnects.
+- Upgrading the connector is `docker compose pull cloudflared && docker compose
+  up -d cloudflared`, and nobody gets dropped. Pin it with `CLOUDFLARED_TAG`
+  if you'd rather not track `latest`.
+- Cloudflare's image runs unmodified: no baked-in binary to keep current.
+- `depends_on: condition: service_healthy` holds the tunnel back until the game
+  answers its healthcheck, so the hostname doesn't 502 on a cold start.
+- Publishing the game's port is optional — it's only there for LAN play and
+  debugging, since the tunnel reaches the game over the compose network. Set
+  `BIND_ADDR=127.0.0.1` and the box exposes nothing at all.
+- The connector's metrics are on `127.0.0.1:2000`; `curl -s localhost:2000/ready`
+  reports connection status when you're wondering whether it's the tunnel or
+  the game.
+
+The game image itself is small and boring: multi-stage build, deps via
+`npm ci --omit=dev`, non-root `node` user, a `HEALTHCHECK` using Node's
+built-in `fetch` (no curl needed), and tini as PID 1 — Node installs no
+`SIGTERM` handler and PID 1 gets no default disposition from the kernel, so
+without tini `docker stop` would hang for the full 10s grace period.
+
+Match tuning works the same as locally, via `.env` or `-e`: `MAP`,
+`SCORE_LIMIT`, `ROUND_MINUTES`, `INTERMISSION_SECONDS`.
+
 ## What's implemented
 
 - **Movement** — WASD, sprint, jump with coyote time and input buffering,

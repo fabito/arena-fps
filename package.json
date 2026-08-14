@@ -7,7 +7,11 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "validate": "node tools/validate-maps.js"
+    "validate": "node tools/validate-maps.js",
+    "up": "docker compose up -d --build",
+    "up:lan": "docker compose up -d --build arena",
+    "logs": "docker compose logs -f",
+    "down": "docker compose down"
   },
   "dependencies": {
     "ws": "^8.18.0"
