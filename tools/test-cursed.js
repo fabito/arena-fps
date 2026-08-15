@@ -21,6 +21,7 @@
 import { WebSocket } from 'ws';
 import {
   MSG, PROTOCOL_VERSION, CURSED, maxHitDamageFor, getSorcerer,
+  SORCERER_ORDER, SORCERERS,
 } from '../src/shared.js';
 
 const PORT = Number(process.argv[2]) || 3000;
@@ -197,6 +198,24 @@ a.send(MSG.TECHNIQUE, { sorc: 'gojo', tech: 'cleave', o: 'not a vector', d: [0, 
 await wait(150);
 check(!b.last(MSG.TECHNIQUE), 'a malformed technique is dropped');
 
+// A Boogie Woogie swap needs BOTH endpoints relayed, or observers see a sorcerer
+// clap and vanish with no indication of where they went.
+b.clear();
+a.send(MSG.TECHNIQUE, {
+  sorc: 'todo', tech: 'swap', o: [1, 1, 1], d: [0, 0, -1], to: [9, 0, 9],
+});
+await wait(150);
+check(JSON.stringify(b.last(MSG.TECHNIQUE)?.to) === JSON.stringify([9, 0, 9]),
+  'a swap relays its destination as well as its origin');
+
+b.clear();
+a.send(MSG.TECHNIQUE, {
+  sorc: 'todo', tech: 'swap', o: [1, 1, 1], d: [0, 0, -1], to: 'over there',
+});
+await wait(150);
+check(b.last(MSG.TECHNIQUE)?.to === undefined,
+  'a malformed destination is dropped without dropping the technique');
+
 b.clear();
 a.send(MSG.DOMAIN, { sorc: 'gojo', open: true, p: [1, 2, 3] });
 await wait(150);
@@ -254,6 +273,39 @@ await wait(400);
 const got = b.count(MSG.AFFLICTED);
 check(got > 0, `a burst of curses is allowed through (${got} of 400)`);
 check(got < 400, 'but a flood of 400 is not relayed in full');
+
+console.log('\nsealed domains');
+// A sealed barrier is enforced entirely client-side, which is only sound because
+// every client can derive the SAME wall from the DOMAIN message plus tables it
+// already has. If a domain's geometry ever needed a field the message doesn't
+// carry, two clients would disagree about where the wall is - and one of them
+// would be able to walk through it.
+b.clear();
+a.send(MSG.DOMAIN, { sorc: 'gojo', open: true, p: [4, 1, 4] });
+await wait(150);
+const dm = b.last(MSG.DOMAIN);
+check(!!dm && dm.sorc === 'gojo' && Array.isArray(dm.p),
+  'a domain arrives with a sorcerer id and a centre - everything needed to seal');
+check(SORCERERS[dm.sorc]?.domain?.sealed === true && SORCERERS[dm.sorc].domain.radius > 0,
+  'and that id resolves to a sealed radius on the receiving side');
+a.send(MSG.DOMAIN, { sorc: 'gojo', open: false });
+await wait(120);
+
+// The barrier is fixed where it opens, so a sealed domain must never follow its
+// caster: everyone it trapped would be dragged around the map behind them.
+const sealedFollowers = SORCERER_ORDER.filter((id) => {
+  const d = SORCERERS[id].domain;
+  return d.sealed && d.follow;
+});
+check(sealedFollowers.length === 0,
+  `no sealed domain also follows its caster${sealedFollowers.length ? ` (${sealedFollowers})` : ''}`);
+
+// Every ultimate has to be earned with damage dealt, not just waited for.
+const ungated = SORCERER_ORDER.filter(
+  (id) => !((SORCERERS[id].domain.requireDamage ?? CURSED.domainDamage) > 0),
+);
+check(ungated.length === 0,
+  `every ultimate is gated behind damage dealt${ungated.length ? ` (${ungated} are not)` : ''}`);
 
 console.log('\nnaming');
 check(getSorcerer('gojo').domain.name === 'UNLIMITED VOID', 'the table survived the round trip');

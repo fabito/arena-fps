@@ -14,6 +14,10 @@
 //     how you write a stun that outlives its cause
 //   * a domain whose ticks add up to more than a full health bar's worth of
 //     unavoidable damage, when the domain is sure-hit and cannot be escaped
+//   * a SEALED domain that also follows its caster, which would drag everyone it
+//     trapped around the map behind them
+//   * a sealed domain too small to fight inside, which is a coffin, not a domain
+//   * an ultimate that can't be earned, or is gated so high nobody ever sees it
 //   * the server's damage cap drifting below what an honest client can deal,
 //     which is the exact failure mode the README already describes: a cap that
 //     hadn't heard of the shotgun rejected every shotgun blast as cheating
@@ -24,7 +28,7 @@
 import {
   SORCERERS, SORCERER_ORDER, DEFAULT_SORCERER_ID, CURSED,
   WEAPONS, PROJECTILES, PLAYER, MAX_HIT_DAMAGE, maxHitDamageFor,
-  energyRules,
+  energyRules, MAPS, MAP_ORDER,
 } from '../src/shared.js';
 
 const errors = [];
@@ -37,6 +41,35 @@ const SLOT_KEYS = SORCERER_ORDER.length;
 
 /** The technique types cursed.js knows how to execute. */
 const KNOWN_TYPES = new Set(['blast', 'shikigami', 'cleave', 'sweep', 'swap']);
+
+/** Below this, a sealed domain is a coffin rather than a space to fight in. */
+const MIN_SEALED_RADIUS = 8;
+
+// ---------------------------------------------------------------------------
+// The sealed-domain clamp, checked once rather than per sorcerer.
+//
+// cursed.js caps a sealed radius at `maxDomainSpan` x the active map's size so no
+// dome can ever seal a whole level. That constant has to leave a domain worth
+// having on the SMALLEST map, or FOUNDRY silently turns every Domain Expansion
+// into a phone box.
+// ---------------------------------------------------------------------------
+
+const smallestMap = Math.min(...MAP_ORDER.map((id) => MAPS[id].arena.size));
+const clampedOnSmallest = smallestMap * CURSED.maxDomainSpan;
+
+if (clampedOnSmallest < MIN_SEALED_RADIUS) {
+  errors.push(
+    `CURSED.maxDomainSpan (${CURSED.maxDomainSpan}) clamps sealed domains to `
+    + `${clampedOnSmallest.toFixed(1)}m on the smallest map (${smallestMap}m), under the `
+    + `${MIN_SEALED_RADIUS}m a domain needs to be fightable`,
+  );
+}
+if (clampedOnSmallest * 2 >= smallestMap) {
+  errors.push(
+    `CURSED.maxDomainSpan (${CURSED.maxDomainSpan}) lets a sealed domain cover `
+    + `${(clampedOnSmallest * 2).toFixed(0)}m of a ${smallestMap}m map — it would trap everyone on it`,
+  );
+}
 
 if (!SORCERERS[DEFAULT_SORCERER_ID]) {
   errors.push(`DEFAULT_SORCERER_ID "${DEFAULT_SORCERER_ID}" is not in SORCERERS`);
@@ -144,6 +177,44 @@ for (const id of SORCERER_ORDER) {
   if (!affectsOthers && !d.buff) {
     err(who, `${d.name} has no radius and no buff — it does nothing`);
   }
+
+  // --- the damage you must earn it with ----------------------------------
+  const owed = d.requireDamage ?? CURSED.domainDamage;
+  if (!(owed > 0)) {
+    err(who, `${d.name} can be opened without earning it — requireDamage must be positive`);
+  }
+  // A kill is roughly a health bar. More than four of them per domain and it is
+  // a feature most matches will never show anybody.
+  if (owed > PLAYER.maxHealth * 4) {
+    warn(who, `${d.name} needs ${owed} damage to unlock — about ${(owed / PLAYER.maxHealth).toFixed(1)} kills, which few rounds will reach`);
+  }
+  // It must be earnable within one life's worth of fighting, or the cooldown is
+  // decorative.
+  if (owed < d.tickDamage) {
+    warn(who, `${d.name} unlocks for less damage than one of its own ticks deals`);
+  }
+
+  // --- sealed barriers ---------------------------------------------------
+  if (d.sealed) {
+    if (!(d.radius > 0)) {
+      err(who, `${d.name} is sealed but has no radius — there is no barrier to seal`);
+    }
+    // The barrier is fixed where it opens. A moving one would drag everybody it
+    // caught across the map behind the caster.
+    if (d.follow) {
+      err(who, `${d.name} is both sealed and following — a moving barrier drags everyone it trapped`);
+    }
+    // Two players plus cover need room. Under about 8m a sealed domain is a
+    // point-blank execution with no counterplay at all, whatever its damage says.
+    if (d.radius < MIN_SEALED_RADIUS) {
+      err(who, `${d.name} seals a ${d.radius}m space — too small to fight in, that's a coffin`);
+    }
+    // The runtime clamp keeps a dome from swallowing a level, so a declared
+    // radius only has to be a sane ceiling for the biggest map.
+    if (d.radius > 30) {
+      err(who, `${d.name} declares a ${d.radius}m radius — larger than any map wants a barrier`);
+    }
+  }
   if (d.spawn && !PROJECTILES[d.spawn.projectile]) {
     err(who, `${d.name} summons unknown projectile "${d.spawn.projectile}"`);
   }
@@ -218,14 +289,25 @@ for (const id of SORCERER_ORDER) {
   const s = SORCERERS[id];
   const rules = energyRules(s);
   const ticks = s.domain.tickMs ? Math.floor(s.domain.durationMs / s.domain.tickMs) : 0;
+  const d = s.domain;
   console.log(
     `  ${s.name.padEnd(8)} ${String(s.stats.maxHealth).padStart(3)}hp`
     + `  ${s.loadout.join('+').padEnd(19)}`
     + `  E ${s.technique.name.padEnd(14)} ${String(s.technique.cost).padStart(3)}ce`
-    + `  F ${s.domain.name.padEnd(22)} ${ticks ? `${ticks} ticks` : 'buff'}`
+    + `  F ${d.name.padEnd(22)} ${String(d.requireDamage ?? CURSED.domainDamage).padStart(3)}dmg`
+    + `  ${(d.sealed ? `sealed ${d.radius}m` : d.radius > 0 ? `${d.radius}m open` : 'self').padEnd(11)}`
+    + `  ${ticks ? `${ticks} ticks` : 'buff'}`
     + `  ${rules.regen > 0 ? `${rules.regen.toFixed(1)}ce/s` : rules.label.toLowerCase()}`,
   );
 }
+
+// What the clamp actually does, per map. This is the line that tells you a
+// Domain Expansion is a different size on FOUNDRY than on DUNES, which is a
+// gameplay fact worth having in front of you when you retune a radius.
+console.log(
+  `\n  sealed domains are capped at ${CURSED.maxDomainSpan * 100}% of the map: `
+  + MAP_ORDER.map((id) => `${MAPS[id].name} ${(MAPS[id].arena.size * CURSED.maxDomainSpan).toFixed(1)}m`).join(', '),
+);
 
 if (warnings.length > 0) {
   console.log(`\n${warnings.length} warning(s):`);

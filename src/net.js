@@ -215,12 +215,19 @@ export class Net {
     });
   }
 
-  /** Cosmetic relay so everyone else can see and hear an instant technique. */
-  technique(sorc, tech, origin, dir) {
+  /**
+   * Cosmetic relay so everyone else can see and hear a technique being cast.
+   *
+   * @param {number[]} [to] second endpoint, for techniques that have one. A
+   *   Boogie Woogie swap needs it: with only the origin, observers see a
+   *   sorcerer clap and disappear with no clue where they went.
+   */
+  technique(sorc, tech, origin, dir, to = null) {
     this.send(MSG.TECHNIQUE, {
       sorc, tech,
       o: origin.map(r2),
       d: dir.map(r3),
+      to: to ? to.map(r2) : undefined,
     });
   }
 

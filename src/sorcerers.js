@@ -36,6 +36,17 @@
 //
 //   radius       metres of effect. 0 means "only me" (a self buff).
 //   follow       true = the domain tracks you; false = it stays where it opened.
+//                A `sealed` domain must NOT follow — see below.
+//   sealed       true = it is a real barrier. An opaque black dome that nobody
+//                outside can see into, nobody outside can walk into, and nobody
+//                caught inside can walk out of — including the caster. This is
+//                the whole point of a Domain Expansion: it is a closed space you
+//                and your target are now both stuck in.
+//
+//                Sealed domains are fixed where they open. A moving barrier
+//                would drag everyone it caught around the map behind the caster,
+//                which is neither the fiction nor playable; validate-sorcerers.js
+//                rejects `sealed` together with `follow`.
 //   sureHit      true = walls don't save anyone inside it. This is the actual
 //                JJK rule for a completed domain, and it is also the single
 //                strongest thing in this file — spend it carefully.
@@ -50,6 +61,11 @@
 //   markedOnly   true = affects only enemies you personally damaged inside
 //                CURSED.markWindowMs. A domain that finishes what you started.
 //   spawn        { projectile, everyMs } — keeps summoning while it's open.
+//   requireDamage how much damage you must have DEALT since your last domain
+//                before this one can be opened. A full meter is not enough: an
+//                ultimate is something you earn during the fight, not something
+//                that arrives on a timer while you hide. Roughly, 100 damage is
+//                one kill.
 //
 // `label` exists because not every ultimate here is a Domain Expansion. Maki
 // has no cursed energy at all, and Black Flash is a state, not a domain. The
@@ -65,6 +81,27 @@ export const CURSED = {
   domainCost: 100,
   /** How long one of Nobara's marks stays on a victim. */
   markWindowMs: 6000,
+  /**
+   * Default for `domain.requireDamage`: the damage you must deal before an
+   * ultimate unlocks. Reset every time you open one, and every time you die — so
+   * it is always "what have you done in THIS fight".
+   */
+  domainDamage: 240,
+  /**
+   * A sealed domain's radius is capped at this fraction of the active map's
+   * size, so no domain can ever seal an entire level.
+   *
+   * Unlimited Void's 22m is right on a 60m ARENA and absurd on 44m FOUNDRY,
+   * where it would trap every player on the server in one dome with nowhere to
+   * stand. Rather than shrink it to the smallest map and lose the difference
+   * between the three domains, the barrier adapts: 0.3 gives a dome at most 60%
+   * as wide as the level. Every client computes it from the same two numbers —
+   * the sorcerer's radius and the server-owned map — so they cannot disagree
+   * about where the wall is.
+   *
+   * Only SEALED domains are clamped. Resonance is 400m on purpose.
+   */
+  maxDomainSpan: 0.3,
   /**
    * Hard ceiling on any blind/slow duration, enforced by the SERVER.
    *
@@ -128,16 +165,20 @@ export const SORCERERS = Object.freeze({
       name: 'UNLIMITED VOID',
       label: 'DOMAIN EXPANSION',
       cost: CURSED.domainCost,
+      requireDamage: 260,
       cooldownMs: 48_000,
       durationMs: 5000,
+      // Big, because everyone it catches is sealed in with Gojo and the point is
+      // that they cannot do anything about it. A small Unlimited Void would be a
+      // coffin rather than a domain.
       radius: 22,
-      follow: true,
+      sealed: true,
       sureHit: true,   // the canonical one. Walls do not help you.
       tickMs: 500,
       tickDamage: 6,
       // Total information overload: they cannot see and can barely move.
       afflict: { blind: 1, slow: 0.4, ms: 700 },
-      text: 'everyone within 22m is blinded and crippled through walls for 5s',
+      text: 'a sealed 22m barrier: everyone trapped inside is blinded and crippled for 5s',
     },
   }),
 
@@ -175,10 +216,11 @@ export const SORCERERS = Object.freeze({
       name: 'MALEVOLENT SHRINE',
       label: 'DOMAIN EXPANSION',
       cost: CURSED.domainCost,
+      requireDamage: 280,
       cooldownMs: 52_000,
       durationMs: 5200,
       radius: 14,
-      follow: true,
+      sealed: true,
       sureHit: true,
       tickMs: 420,
       // 12 ticks x 9 x his 1.18 passive = ~127. Deliberately more than a health
@@ -188,7 +230,7 @@ export const SORCERERS = Object.freeze({
       // ceiling, and it caught this number at 13.
       tickDamage: 9,
       afflict: { slow: 0.85, ms: 500 },
-      text: 'a barrierless shrine that follows you and cleaves everything near it',
+      text: 'a sealed 14m shrine that cleaves everything trapped in it — including you',
     },
   }),
 
@@ -224,19 +266,22 @@ export const SORCERERS = Object.freeze({
       name: 'CHIMERA SHADOW GARDEN',
       label: 'DOMAIN EXPANSION',
       cost: CURSED.domainCost,
+      requireDamage: 220,
       cooldownMs: 46_000,
       durationMs: 6000,
       radius: 20,
-      follow: true,
+      sealed: true,
       // Incomplete on purpose — his is, in the manga, and it gives the domain a
       // real weakness: break line of sight and the shadows can't reach you.
+      // Inside a sealed 20m dome that still leaves cover to use, which is what
+      // makes his the only escapable-ish one of the three.
       sureHit: false,
       tickMs: 600,
       tickDamage: 4,
       afflict: { blind: 0.72, slow: 0.7, ms: 800 },
       buff: { speed: 1.25 },
       spawn: { projectile: 'divinedog', everyMs: 1400 },
-      text: 'floods 20m with shadow: they are blind, you are fast, and dogs keep coming',
+      text: 'a sealed 20m dome flooded with shadow: they are blind, you are fast, dogs keep coming',
     },
   }),
 
@@ -270,12 +315,16 @@ export const SORCERERS = Object.freeze({
       name: 'RESONANCE',
       label: 'MAXIMUM TECHNIQUE',
       cost: CURSED.domainCost,
+      requireDamage: 200,
       cooldownMs: 44_000,
       durationMs: 4500,
       // Map-wide, because that is the entire point: a nail in a straw doll
       // reaches its owner wherever they ran to.
       radius: 400,
       follow: true,
+      // NOT a domain and therefore not a barrier — it is a Maximum Technique, and
+      // sealing a 400m sphere would seal the entire map.
+      sealed: false,
       sureHit: true,
       markedOnly: true,
       tickMs: 500,
@@ -332,9 +381,12 @@ export const SORCERERS = Object.freeze({
       name: 'SPLIT SOUL',
       label: 'MAXIMUM OUTPUT',
       cost: CURSED.domainCost,
+      // Lower than a real domain: her meter only fills by fighting in the first
+      // place, so the damage gate is already most of the way paid.
+      requireDamage: 180,
       cooldownMs: 40_000,
       durationMs: 8000,
-      radius: 0,   // self only: no dome, no sure hit, just her
+      radius: 0,   // self only: no dome, no barrier, no sure hit, just her
       buff: { speed: 1.45, damage: 1.6, jump: 1.15 },
       text: 'eight seconds of +45% speed and +60% damage. No domain. Just her.',
     },
@@ -371,6 +423,7 @@ export const SORCERERS = Object.freeze({
       name: 'BLACK FLASH',
       label: 'MAXIMUM OUTPUT',
       cost: CURSED.domainCost,
+      requireDamage: 240,
       cooldownMs: 42_000,
       durationMs: 7000,
       radius: 0,

@@ -129,7 +129,8 @@ Match tuning works the same as locally, via `.env` or `-e`: `MAP`,
 - **Match flow** — FFA scoring, kill feed, server-owned 3s respawn timer
 - **HUD** — health, ammo, scoreboard, hit markers, damage vignette
 - **Sound** — fully synthesised: gunshots, positional enemy fire, footsteps,
-  reload, hit confirms, death, kill chime, jump/land, impacts (`M` to mute)
+  reload, hit confirms, death, kill chime, jump/land, impacts, and a separate
+  vocabulary for cursed energy that never starts on a transient (`M` to mute)
 
 ## Architecture
 
@@ -199,8 +200,27 @@ If you write your own collision code, expect to rediscover this.
 
 `WEAPONS` in `src/shared.js` is the single source of truth. The firing code has
 no per-weapon branches — `kind` selects hitscan or projectile, and everything
-else is numbers. Adding a seventh weapon means adding a table entry and a shape
+else is numbers. Adding an eighth weapon means adding a table entry and a shape
 in `_buildViewModel`, nothing more.
+
+The melee cursed tool is the proof: it is a hitscan weapon with a 3.4m range, so
+the ray simply cannot reach anything far away. No second code path. The one thing
+it needed was `melee: true`, meaning "no ammunition anywhere" — its magazine and
+reserve are `Infinity`, which is the correct answer for every check that counts
+rounds (`mag === 0`, `mag >= magazine`, `reserve <= 0`) and the wrong thing to
+print, so the HUD is the only place that has to know.
+
+#### Slots belong to the sorcerer, not to the weapon
+
+Each sorcerer carries two of the seven, so "slot 1" is Maki's cursed tool and
+Nobara's sniper. Nothing reads `WEAPONS[id].slot` any more — a slot is a position
+in the character's own `loadout`.
+
+WEAPON_ORDER survives as the **wire code** for a weapon, and it has to: the
+snapshot tells everyone which weapon you're holding so they can draw the right
+silhouette, and your slot number means nothing to them because their slot 1 is a
+different gun. Send the slot instead of a global code and every remote player
+appears to be holding whatever *you* have in that slot.
 
 Several things derive from the table rather than being hardcoded, and this
 matters: the server's damage cap (`MAX_HIT_DAMAGE`) and fire-rate limiter
@@ -276,6 +296,108 @@ The same reasoning is what makes SPIRE's heights legal: the ziggurat steps 1.5m
 per tier (one jump), the 3.0m towers are unreachable without their staircases,
 and the bridges are flush with the tower tops so you walk across the seam
 instead of catching on it.
+
+## Sorcerers
+
+| | Passive | `E` technique | `F` ultimate | Carries |
+| --- | --- | --- | --- | --- |
+| **GOJO** | Infinity — damage taken −22%, plus one hit negated outright every 6s untouched | **Red** — repelling blast, huge knockback, cannot hurt him | **Unlimited Void** — sealed 22m dome, blind + cripple through walls | cursed tool, rifle |
+| **SUKUNA** | Heavenly Vessel — deal +18%, take +8% | **Dismantle** — instant 15m slashing cone | **Malevolent Shrine** — sealed 14m dome, ~127 damage over 5s | cursed tool, shotgun |
+| **MEGUMI** | Wisdom — cursed energy regenerates 40% faster | **Divine Dogs** — two homing shikigami | **Chimera Shadow Garden** — sealed 20m dome, darkness, endless dogs | rifle, grenade |
+| **NOBARA** | Hairpin Precision — headshot multipliers +25% | **Hairpin** — a nail, and it *marks* them | **Resonance** — everyone you hurt in the last 6s takes damage anywhere on the map | sniper, SMG |
+| **MAKI** | Heavenly Restriction — no cursed energy at all: +14% speed, +20% damage, −8% taken | **Playful Cloud** — 6m melee arc that launches | **Split Soul** — 8s of +45% speed, +60% damage | cursed tool, SMG |
+| **TODO** | Brawler — 115 health, +12% speed, +10% damage | **Boogie Woogie** — trade places with whoever you're aiming at | **Black Flash** — 7s where every hit is 2.4× | shotgun, rocket |
+
+`src/sorcerers.js` is the balance sheet and `src/cursed.js` is the engine that
+executes it. The engine has no per-character branches, for the same reason the
+firing code has no per-weapon ones: a technique is a `type` plus numbers.
+
+### One meter, two buttons
+
+Cursed energy pays for both `E` and `F`, so **spamming your technique delays your
+domain**. That tension is the whole economy; keep it if you retune anything.
+
+Maki is the deliberate exception. She has no cursed energy in the fiction, so her
+meter is **momentum** and fills only by dealing and taking damage — she cannot
+stand in a corner waiting for an ultimate, which is exactly the character.
+
+### An ultimate is earned, not waited for
+
+A full meter is **not enough**. Each domain also demands a quota of damage you
+have personally dealt since your last one — 180 for Maki, 280 for Malevolent
+Shrine — and the counter resets both when you open one and when you die. So it
+always answers "what have you done in *this* fight".
+
+Without it, cursed energy alone made an ultimate a function of elapsed time: you
+could hide for fifteen seconds and open a Domain Expansion having contributed
+nothing. The HUD shows the debt (`112/280 DMG`) rather than the price whenever
+that is the gate you're failing, because "go and fight" and "wait a moment" are
+different instructions.
+
+### A domain is a sealed space
+
+![sealed from outside](shots/domain-sealed-outside.png)
+
+The three real Domain Expansions set `sealed: true`, and that means all of:
+
+- **You cannot see in.** The outer shell is opaque near-black with a coloured
+  rim, drawn `FrontSide` so it is a solid wall from outside and nothing more.
+  Nameplates are hidden too — they draw with `depthTest: false` so they never
+  clip into level geometry, which also means they'd happily float on top of a
+  barrier you can't see through and announce who is behind it.
+- **You cannot get in, and they cannot get out.** Whether it caught you is
+  decided *once*, from where you were standing when it opened. Sprint-jumping at
+  the wall for three seconds moves you exactly nowhere.
+- **Including the caster.** A domain you can walk out of while your victim can't
+  is not a domain, it's a trap.
+
+![sealed from inside](shots/domain-sealed-inside.png)
+
+The *interior* is deliberately not opaque — occupants see a caged version of the
+fight they're trapped in. An opaque inside would just be a black screen, and
+"you cannot play for five seconds" is not a mechanic. The blindness in `afflict`
+is what punishes them, and it lapses on a timer they can escape by moving.
+
+Three details that are easy to get wrong:
+
+**A sealed barrier must not follow its caster.** Everyone it trapped would be
+dragged around the map behind them. `validate-sorcerers.js` rejects the
+combination outright rather than trusting anyone to remember.
+
+**The barrier is a cylinder, not the sphere it's drawn as.** On a sphere of
+radius 14 the surface at 13.9m out is only 1.67m overhead — under the 1.80m jump
+apex — so the rim would be hoppable. The one thing a sealed domain must never be
+is escapable by accident.
+
+**Its radius adapts to the map.** Unlimited Void's 22m is right on a 60m ARENA
+and absurd on 44m FOUNDRY, where it would seal every player on the server into
+one dome. So a sealed radius is capped at 30% of the level:
+
+| | ARENA 60m | FOUNDRY 44m | SPIRE 56m | DUNES 76m |
+| --- | --- | --- | --- | --- |
+| Sealed radius | 18.0m | 13.2m | 16.8m | 22.0m |
+
+Every client derives that from the same two numbers — the sorcerer's declared
+radius and the server-owned map — so nobody has to agree about it over the wire,
+which is what makes a client-enforced barrier sound at all.
+
+### Sure hit
+
+`sureHit` means walls don't save you: the domain skips its line-of-sight check.
+That is the actual rule for a completed domain in the source material and it is
+the strongest single flag in the table. Megumi's is incomplete on purpose, which
+is why his 20m dome still leaves cover worth using and the other two don't.
+
+### Adding a seventh sorcerer
+
+Write the entry, add it to `SORCERER_ORDER`, run `npm run validate`. Nothing else
+needs to know it exists — the picker, the HUD, the slots, the server's damage cap
+and the number keys are all derived from the table.
+
+You only touch `cursed.js` if the character needs a genuinely new *kind* of
+effect. The five it implements are `blast`, `shikigami`, `cleave`, `sweep` and
+`swap`; a domain is whichever of `tickDamage` / `afflict` / `buff` / `spawn` /
+`markedOnly` / `sealed` / `sureHit` it happens to set.
 
 ## Maps
 
@@ -456,8 +578,37 @@ public.
 
 `validateHit()` in `server.js` is the seam where you'd tighten this up. It
 already rejects self-damage, unknown targets, damage above the weapon maximum,
-shots beyond weapon range, and shots faster than the fire rate. The remaining
-steps, in rough order of value:
+shots beyond weapon range, and shots faster than the fire rate.
+
+Since the server now knows which sorcerer each client picked, that damage cap is
+**per shooter** rather than global: Todo's Black Flash is a legitimate 2.4×, so
+only Todo is trusted with it, and a Gojo claiming Todo's numbers gets clamped
+from 523 to 199. Deriving the cap from the tables rather than hardcoding it is
+the same lesson as before — the old hardcoded 44 rejected every shotgun blast as
+cheating, and a cap that hadn't heard of ultimates would reject Maki's.
+
+Cursed techniques are relayed rather than simulated, so the checks on them bound
+what a message can *do*:
+
+- Status durations are clamped to `CURSED.maxAfflictMs`. Without that, one
+  modified client could send `blind: 1, ms: 999999` and simply switch somebody
+  off for the rest of the round.
+- A Boogie Woogie swap **carries no coordinates**. The server substitutes the
+  position it last saw the caster in, because otherwise the message is a
+  teleport-anyone-anywhere primitive — a far worse cheat than the ones this model
+  already accepts.
+- The channel is rate-limited with a token bucket, because a domain tick
+  legitimately emits one message per victim in the same millisecond while abuse
+  looks like hundreds per second.
+
+The sealed barrier is enforced entirely client-side, which is only sound because
+every client derives the *same* wall from the DOMAIN message plus tables it
+already has: a sorcerer id, a centre, and the active map's size. If a domain's
+geometry ever needed a field the message doesn't carry, two clients would
+disagree about where the wall is and one of them could walk through it.
+`tools/test-cursed.js` asserts that the message is sufficient.
+
+The remaining steps, in rough order of value:
 
 1. Raycast server-side against the active map's `obstacles` to verify line of
    sight (the server already imports the same map data the client renders)
@@ -491,6 +642,15 @@ CC0 sources that need no attribution: [Kenney](https://kenney.nl/assets),
 
 ## Ideas for next
 
+- More sorcerers — Yuji (Divergent Fist), Nanami (Ratio Technique), Yuta, Mahito.
+  The table is the only file that has to change unless they need a new *kind* of
+  effect
+- A sealed domain should probably stop bullets as well as people. Right now the
+  barrier constrains movement only; outsiders can still shoot into a dome they
+  cannot see into. Adding the shell to `hitMeshes` is a two-line change and a
+  decal-lifetime problem, which is why it isn't done yet
+- Domain clashes — two domains opening on top of each other currently resolves as
+  "newest barrier wins". The source material has a much more interesting answer
 - Per-map weapon sets — DUNES wants the sniper, FOUNDRY wants it gone. The
   weapons table and the maps are both data; nothing stands in the way
 - Map-specific spawn logic for team modes (the ballot and rotation already work)
@@ -507,13 +667,16 @@ CC0 sources that need no attribution: [Kenney](https://kenney.nl/assets),
 
 ## Testing notes
 
-There are two scripts. Neither needs a browser:
+There are four scripts. None of them needs a browser:
 
 ```bash
-npm run validate                     # static checks on all map data
+npm run validate                     # static checks on map data AND the roster
 
 INTERMISSION_SECONDS=3 SCORE_LIMIT=2 PORT=3111 node server.js &
 node tools/test-rotation.js 3111     # two scripted clients drive a live server
+
+PORT=3112 node server.js &
+node tools/test-cursed.js 3112       # ...and everything the server won't trust
 ```
 
 `validate-maps.js` exists because map data is the one part of this codebase that
@@ -539,6 +702,33 @@ nothing, a vote for a map not on the ballot is ignored, a majority switches
 immediately, everyone gets a distinct spawn, the score limit ends the round and
 names a winner, the intermission resolves the plurality, scores reset, and a
 disconnect lowers the threshold enough to pass a vote that was one short.
+
+**`validate-sorcerers.js` found three real bugs on its first run**, which is the
+best argument for writing it. The table's own defaults were being silently
+dropped by a spread-order mistake (`{...defaults, ...def}` where `def.stats`
+replaced the whole merged object), so every sorcerer had `maxHealth: undefined`.
+Malevolent Shrine dealt 184 unavoidable damage inside a sure-hit domain against a
+100 health bar. And Nobara could honestly land 248 damage while the server capped
+her at 199, so her real headshots would have been silently clamped. It also
+refuses a sealed domain that follows its caster, one too small to fight in, one
+large enough to seal a whole level, and an ultimate with no damage gate.
+
+`test-cursed.js` drives a live server and asserts the parts a browser can't
+check, which are all the places a modified client would attack: absurd damage is
+clamped to the shooter's own character, a blind claiming 200 seconds is cut to
+two, a negative slow is dropped rather than applied, a swap's claimed coordinates
+are discarded in favour of the server's, a living player cannot change character
+to dodge a cooldown, an unknown sorcerer id gets you into the game as the default
+rather than being refused, and a flood of 400 curses is not relayed in full.
+
+**It also caught a bug that predated all of this and had never been noticed.**
+The projectile kind was sent as `type`, which is also the message envelope's
+field name — and `{ type, ...data }` let the payload win. Every PROJECTILE went
+out as `{type:'rocket'}`, matched no case on the server, and was never relayed:
+**nobody had ever seen anybody else's rocket or grenade.** The damage still
+arrived, because that travels as a HIT, which is exactly why it survived so long.
+The field is now `k`, and `type` is spread last in every sender so the whole class
+of collision is impossible rather than fixed twice.
 
 Verified via the Chrome DevTools Protocol against a live server: module loading,
 25 colliders built, WebSocket handshake, 20-snapshot interpolation buffers,
@@ -583,6 +773,33 @@ hit rates, semi-auto firing exactly once per click while full-auto matches its
 RPM, rocket flight speed and detonation, grenade arc/bounce/fuse timing (2427ms
 against a 2400ms fuse), splash damage with knockback, rocket jumping (46
 self-damage, 8.5m/s launch), and line-of-sight blocking through walls.
+
+### Cursed energy was verified the same way
+
+Against a live server with a scripted opponent, driven through the Chrome
+DevTools Protocol: all six techniques firing and landing (Red 71 at the feet plus
+14.6m/s of knockback, both Divine Dogs homing onto a target 7m away for 52 each,
+Dismantle 72 in a cone at 7m and nothing at 30m while still costing you the
+energy, Playful Cloud 92 with a launch, a swap teleporting the victim to the
+caster's server-side position); Gojo's Infinity negating the first hit entirely
+and the second landing for exactly 40 × 0.78; `selfMultiplier: 0` meaning zero
+self-damage while keeping the knockback, so Red is a movement tool; Maki's
+momentum refusing to fill while idle and gaining 0.7 per damage dealt; Resonance
+reaching a marked target through 61.6m of geometry while Megumi's incomplete
+domain is blocked by the same wall; marks expiring on their own; and the whole
+respawn character swap — die as Gojo, press `5`, come back as Maki with her
+loadout, her health pool and a MOMENTUM meter.
+
+The barrier was verified by holding sprint and jump into it for three seconds and
+asserting the distance from the centre: exactly `radius - PLAYER.radius` from the
+inside, exactly `radius + PLAYER.radius` from the outside, and released the frame
+the domain closes. The dome stays put while its caster walks 9.4m inside it.
+
+The map-change teardown was checked the way the rest of the disposal is: leave a
+dome and a set of slashes standing, cycle FOUNDRY → SPIRE → DUNES → ARENA, and
+come back to *exactly* the boot geometry count. That check is also what caught a
+domain surviving a map change — the dome was cleared but the domain kept ticking
+from a centre on a level nobody was on any more.
 
 The remaining gap is the collision and weapon work above, which is still driven
 by hand through devtools rather than by a script. It's the clearest candidate to

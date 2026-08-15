@@ -630,6 +630,9 @@ wss.on('connection', (ws, req) => {
           sorc: isSorcererId(msg.sorc) ? msg.sorc : client.sorc,
           tech: typeof msg.tech === 'string' ? msg.tech.slice(0, 16) : 'cleave',
           o: msg.o, d: msg.d,
+          // Optional second endpoint (a swap's destination). Cosmetic only — the
+          // authoritative swap position is the one we substitute into MSG.CURSE.
+          to: isVec3(msg.to) ? msg.to : undefined,
         }, id);
         break;
       }

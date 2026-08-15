@@ -106,6 +106,8 @@ const startSorcerer = getSorcerer(isSorcererId(savedSorcerer) ? savedSorcerer : 
 const weapon = new Loadout(camera, scene, hitMeshes, startSorcerer.loadout);
 const projectiles = new ProjectileSystem(scene, colliders, hitMeshes);
 const cursed = new CursedEnergy({ scene, hitMeshes, audio });
+// Boot value; loadMap() keeps it current from then on.
+cursed.mapSize = getMap(DEFAULT_MAP_ID).arena.size;
 
 viewScene.add(weapon.viewGroup);
 
@@ -341,6 +343,11 @@ function loadMap(mapId) {
   const map = getMap(mapId);
   world.load(map);
 
+  // A sealed domain's radius is capped against the size of the level, so no dome
+  // can ever seal a whole map. Every client derives it from the same two numbers,
+  // so nobody has to agree about it over the wire.
+  cursed.mapSize = map.arena.size;
+
   // Tone mapping is part of the map's look, not a global constant — DUNES needs
   // less exposure than SPIRE's night sky.
   renderer.toneMappingExposure = map.theme.exposure;
@@ -567,9 +574,11 @@ net.on(MSG.TECHNIQUE, (msg) => {
 
 net.on(MSG.DOMAIN, (msg) => {
   if (msg.by === state.myId) return;
-  const opened = cursed.remoteDomain(msg, camera.position);
+  // The player is passed in because a sealed domain has to work out, locally,
+  // whether it just caught us — see _seal() in cursed.js.
+  const opened = cursed.remoteDomain(msg, camera.position, player);
   if (opened) {
-    hud.announceDomain(opened.sorc, opened.def.label, opened.def.name, false);
+    hud.announceDomain(opened.sorc, opened.def.label, opened.def.name, false, opened.trapped);
   }
 });
 
@@ -749,7 +758,9 @@ input.onPress('KeyE', () => {
 input.onPress('KeyF', () => {
   if (player.dead) return;
   if (cursed.useDomain(cursedContext(), onCursedAction)) {
-    hud.announceDomain(cursed.sorcerer, cursed.domainDef.label, cursed.domainDef.name, true);
+    hud.announceDomain(
+      cursed.sorcerer, cursed.domainDef.label, cursed.domainDef.name, true,
+    );
   }
 });
 
@@ -771,7 +782,7 @@ function onCursedAction(a) {
   switch (a.type) {
     // An instant technique's visuals, for everyone else's screen.
     case 'technique':
-      net.technique(a.sorc, a.tech, a.origin, a.dir);
+      net.technique(a.sorc, a.tech, a.origin, a.dir, a.to);
       break;
 
     // Damage and status. Same shape as a bullet hit: we claim it, the victim
@@ -852,6 +863,7 @@ function frame() {
   player.speedScale = cursed.speedScale;
   player.jumpScale = cursed.jumpScale;
   player.damageTakenScale = cursed.damageTakenScale;
+  player.barrier = cursed.barrier;
   weapon.damageScale = cursed.damageScale;
   weapon.headshotScale = cursed.headshotScale;
 
@@ -1018,6 +1030,10 @@ function frame() {
 
   for (const remote of remotes.values()) {
     remote.update(now, dt);
+    // A sealed domain is opaque, so bodies inside it are occluded for free — but
+    // nameplates deliberately draw through geometry, and would otherwise hover on
+    // top of a black wall announcing exactly who is trapped behind it.
+    remote.setConcealed(cursed.concealsPoint(remote.group.position));
     remote.updateNameplate(camera);
   }
 
@@ -1047,6 +1063,11 @@ function frame() {
     domainCooldown: cursed.domainCooldown(now),
     empowered: cursed.empowered,
     negateReady: cursed.negateReady,
+    // An ultimate is earned: until you have dealt this much damage, the F chip
+    // shows the debt instead of the price.
+    domainProgress: cursed.domainProgress,
+    damageDealt: Math.round(cursed.damageDealt),
+    damageNeeded: cursed.domainDamageNeeded,
   });
   hud.setBlind(cursed.blind, cursed.blindTone);
 

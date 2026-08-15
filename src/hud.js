@@ -379,7 +379,7 @@ export class Hud {
     const key = [
       c.sorcerer.id, pct, c.techniqueReady, c.domainReady, c.empowered,
       c.negateReady, Math.round(c.techniqueCooldown * 20),
-      Math.round(c.domainCooldown * 20),
+      Math.round(c.domainCooldown * 20), c.damageDealt,
     ].join('|');
     if (key === this._lastCursedKey) return;
     this._lastCursedKey = key;
@@ -400,7 +400,13 @@ export class Hud {
       key: 'F', name: s.domain.name,
       ready: c.domainReady, cooldown: c.domainCooldown,
       cost: s.domain.cost, energy: c.energy, color: s.color,
-      ultimate: true,
+      // The damage gate outranks the price on the readout. Both can be unmet at
+      // once, and "go and fight" is more useful to know than "you need 12 more
+      // cursed energy", because only one of the two will pass on its own.
+      earned: c.damageDealt >= c.damageNeeded,
+      progress: c.domainProgress,
+      damageDealt: c.damageDealt,
+      damageNeeded: c.damageNeeded,
     });
 
     // Gojo's banked negation, shown on the meter itself rather than as a fourth
@@ -410,16 +416,26 @@ export class Hud {
   }
 
   _paintChip(el, a) {
-    const broke = !a.ready && a.energy < a.cost;
+    const unearned = a.earned === false;
+    const broke = !a.ready && !unearned && a.energy < a.cost;
+
     el.classList.toggle('ready', a.ready);
     el.classList.toggle('broke', broke);
+    el.classList.toggle('unearned', unearned);
     el.style.setProperty('--chip', a.color);
-    // The cooldown is a bottom-up fill, so "nearly ready" is visible peripherally
-    // without reading a number.
+
+    // Two independent fills, both bottom-up so "nearly there" is visible
+    // peripherally without reading a number: the cooldown, and — for an ultimate
+    // you have not earned yet — progress toward the damage you owe.
     el.querySelector('.cd').style.height = `${Math.round(a.cooldown * 100)}%`;
+    const earn = el.querySelector('.earn');
+    if (earn) earn.style.height = unearned ? `${Math.round(a.progress * 100)}%` : '0';
+
     el.querySelector('.nm').textContent = a.name;
     el.querySelector('.k').textContent = a.key;
-    el.querySelector('.cost').textContent = broke ? `${Math.ceil(a.cost - a.energy)} SHORT` : a.cost;
+    el.querySelector('.cost').textContent = unearned
+      ? `${a.damageDealt}/${a.damageNeeded} DMG`
+      : broke ? `${Math.ceil(a.cost - a.energy)} SHORT` : a.cost;
   }
 
   /** Whiteout (Unlimited Void) or blackout (Chimera Shadow Garden). */
@@ -436,11 +452,12 @@ export class Hud {
    * information the whole server needs, and in the anime it is the entire point
    * of the moment.
    */
-  announceDomain(sorcerer, label, name, isMine) {
-    this.el.domainLabel.textContent = label;
+  announceDomain(sorcerer, label, name, isMine, trapped = false) {
+    this.el.domainLabel.textContent = trapped ? 'SEALED IN — NO WAY OUT' : label;
     this.el.domainName.textContent = name;
     this.el.domainName.style.color = sorcerer.color;
     this.el.domainBanner.classList.toggle('mine', !!isMine);
+    this.el.domainBanner.classList.toggle('trapped', !!trapped);
     this.el.domainBanner.classList.add('show');
 
     clearTimeout(this._domainTimer);
@@ -498,6 +515,11 @@ export class Hud {
         <span class="sd-tag ult">F</span>
         <span><b>${escapeHtml(s.domain.name)}</b> ${escapeHtml(s.domain.text)}
           <i>${escapeHtml(s.domain.label)}</i></span>
+      </div>
+      <div class="sd-row">
+        <span class="sd-tag">UNLOCK</span>
+        <span>deal <b>${s.domain.requireDamage ?? CURSED.domainDamage}</b> damage
+          to earn it — a full meter is not enough</span>
       </div>
       <div class="sd-row">
         <span class="sd-tag">KIT</span>

@@ -100,6 +100,13 @@ export class Player {
     /** Passive incoming-damage multiplier (Gojo's Infinity, Maki's toughness). */
     this.damageTakenScale = 1;
 
+    /**
+     * A sealed domain's barrier, written by main.js from cursed.js. See
+     * `_applyBarrier` at the bottom of the movement code.
+     * @type {{x:number, z:number, radius:number, inside:boolean}|null}
+     */
+    this.barrier = null;
+
     this._coyoteTimer = 0; // grace period for jumping just after leaving ground
     this._jumpBuffer = 0;  // grace period for pressing jump just before landing
 
@@ -246,6 +253,12 @@ export class Player {
       this.onGround = true;
     }
 
+    // A domain barrier is resolved AFTER the world, not before. Geometry and a
+    // barrier can disagree — a crate against the rim, a staircase crossing it —
+    // and when they do, the barrier has to be the constraint that survives,
+    // because a domain you can leave by standing on a box is not sealed.
+    this._applyBarrier();
+
     // --- landing event ------------------------------------------------------
     // A jump takes several frames to leave the ground, so ignore the frame we
     // jumped on or you get a land sound every time you press space.
@@ -328,6 +341,56 @@ export class Player {
       this._boundsInto(_box); // re-derive after moving; order matters
     }
     this.velocity[axis] = 0;
+  }
+
+  /**
+   * Keep us on our side of a sealed domain.
+   *
+   * Which side that is was decided when the domain opened (see `_seal` in
+   * cursed.js): if it caught you, you cannot get out, and if it didn't, you
+   * cannot get in. Both directions matter — a barrier that only held people in
+   * would be a wall their friends could walk through to help.
+   *
+   * It is a cylinder in XZ rather than the sphere it is drawn as, and that is
+   * deliberate: on a sphere of radius 14 the surface at 13.9m out is 1.67m
+   * overhead, under the 1.80m jump apex, so the rim would be hoppable. The one
+   * thing a sealed domain must never be is escapable by accident.
+   *
+   * The push-out is radial and it zeroes the outward velocity component only, so
+   * you slide along the inside of the barrier instead of stopping dead against
+   * it — the same reason the world collision resolves one axis at a time.
+   */
+  _applyBarrier() {
+    const b = this.barrier;
+    if (!b) return;
+
+    const dx = this.position.x - b.x;
+    const dz = this.position.z - b.z;
+    const dist = Math.hypot(dx, dz);
+
+    // Our own radius, on the correct side: trapped inside, our body must fit
+    // within the wall; kept outside, it must stay clear of it.
+    const limit = b.inside ? b.radius - PLAYER.radius : b.radius + PLAYER.radius;
+
+    if (b.inside ? dist <= limit : dist >= limit) return;
+
+    // Dead centre with nowhere to be pushed: pick a direction rather than
+    // dividing by zero. Only reachable for the "kept outside" case, and only if
+    // somebody opened a domain exactly on top of us.
+    const nx = dist > 1e-4 ? dx / dist : 1;
+    const nz = dist > 1e-4 ? dz / dist : 0;
+
+    this.position.x = b.x + nx * limit;
+    this.position.z = b.z + nz * limit;
+
+    // Kill only the component heading through the wall. Keep the tangential part
+    // so movement along the barrier still feels like movement.
+    const outward = this.velocity.x * nx + this.velocity.z * nz;
+    const crossing = b.inside ? outward > 0 : outward < 0;
+    if (crossing) {
+      this.velocity.x -= outward * nx;
+      this.velocity.z -= outward * nz;
+    }
   }
 
   /** Vertical movement, and the only place `onGround` becomes true. */

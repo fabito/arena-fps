@@ -414,7 +414,7 @@ export const MSG = {
 
   // Cursed techniques. Both directions: the client says what it did, the
   // server relays it to everyone else for visuals and sound.
-  TECHNIQUE: 'tech',      // { by, sorc, tech, o:[x,y,z], d:[x,y,z] }
+  TECHNIQUE: 'tech',      // { by, sorc, tech, o:[x,y,z], d:[x,y,z], to?:[x,y,z] }
   DOMAIN: 'domain',       // { by, sorc, open:boolean, p:[x,y,z] }
   SORCERER: 'sorc',       // { id, sorc } someone (re)picked a character
 

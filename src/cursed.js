@@ -64,6 +64,13 @@ export class CursedEnergy {
     this.sorcerer = getSorcerer(this.sorcererId);
     this.rules = energyRules(this.sorcerer);
 
+    /**
+     * Size of the active map, written by main.js on every map load. A sealed
+     * domain is capped against it so no dome can ever swallow a whole level —
+     * see `domainRadius` below.
+     */
+    this.mapSize = null;
+
     /** Spend it on E, save it for F. One meter, two buttons. */
     this.energy = CURSED.maxEnergy * 0.45;
 
@@ -72,6 +79,29 @@ export class CursedEnergy {
 
     /** Our own domain / ultimate, while it lasts. */
     this.domain = null;
+
+    /**
+     * Damage we have dealt since our last domain (or since we last died).
+     *
+     * An ultimate is earned, not waited for: a full meter alone won't open one.
+     * Without this you could sit in a corner for fifteen seconds and open a
+     * Domain Expansion having contributed nothing to the fight, which is both
+     * bad play and bad Jujutsu Kaisen.
+     */
+    this.damageDealt = 0;
+
+    /**
+     * The sealed barrier we are currently subject to, if any — ours or somebody
+     * else's. `player.js` reads this and refuses to let us cross it.
+     *
+     * `inside` is decided ONCE, at the moment the domain opens, from where we
+     * were standing. That is the whole mechanic: if it caught you, you are stuck
+     * in it, and if it didn't, you cannot get in to help.
+     *
+     * @type {{owner:number, x:number, z:number, radius:number, inside:boolean,
+     *   endsAt:number}|null}
+     */
+    this.barrier = null;
 
     /** Buff multipliers from an ultimate, and when they lapse. */
     this._buff = null;
@@ -120,6 +150,11 @@ export class CursedEnergy {
   /** Fresh life: full-ish meter, no cooldowns, no leftover status. */
   resetForSpawn() {
     this.energy = CURSED.maxEnergy * 0.45;
+    this.damageDealt = 0;
+    // Never carry a barrier through a death. The server can respawn you inside
+    // somebody's live domain, and being sealed into a fight you were teleported
+    // into is not a mechanic, it's a punishment for bad luck.
+    this.barrier = null;
     this._techReadyAt = 0;
     this._domainReadyAt = 0;
     this._buff = null;
@@ -142,6 +177,21 @@ export class CursedEnergy {
   get technique() { return this.sorcerer.technique; }
   get domainDef() { return this.sorcerer.domain; }
 
+  /**
+   * The radius a domain actually gets on this map.
+   *
+   * Sealed domains are clamped to a fraction of the level, so a 22m Unlimited
+   * Void doesn't seal all 44m of FOUNDRY. Deterministic from the sorcerer plus
+   * the server-owned map, which is what lets the caster and every observer draw
+   * the same wall and enforce the same barrier without exchanging a number.
+   *
+   * @param {object} def a `domain` entry
+   */
+  domainRadius(def) {
+    if (!def.sealed || !(def.radius > 0) || !this.mapSize) return def.radius;
+    return Math.min(def.radius, this.mapSize * CURSED.maxDomainSpan);
+  }
+
   /** 0 = ready, 1 = just used. Drives the sweep on the ability chip. */
   techniqueCooldown(now = performance.now()) {
     const def = this.technique;
@@ -157,9 +207,24 @@ export class CursedEnergy {
     return now >= this._techReadyAt && this.energy >= this.technique.cost;
   }
 
+  /** How much damage this sorcerer must deal to unlock their ultimate. */
+  get domainDamageNeeded() {
+    return this.domainDef.requireDamage ?? CURSED.domainDamage;
+  }
+
+  /** 0..1 toward that requirement, for the HUD. */
+  get domainProgress() {
+    return clamp01(this.damageDealt / this.domainDamageNeeded);
+  }
+
+  get domainEarned() {
+    return this.damageDealt >= this.domainDamageNeeded;
+  }
+
   domainReady(now = performance.now()) {
     return now >= this._domainReadyAt
       && this.energy >= this.domainDef.cost
+      && this.domainEarned
       && !this.domain;
   }
 
@@ -212,6 +277,7 @@ export class CursedEnergy {
     this.energy = Math.min(
       CURSED.maxEnergy, this.energy + this.rules.perDamageDealt * amount,
     );
+    this.damageDealt += amount;
     if (victimId != null) this._marks.set(victimId, performance.now());
   }
 
@@ -256,13 +322,18 @@ export class CursedEnergy {
     const origin = this._muzzle(ctx.camera);
     const dir = forwardOf(ctx.camera);
 
+    // Anything a technique needs to tell other clients beyond origin+direction.
+    // Only the swap uses it: without its destination, everyone else sees a
+    // sorcerer clap and vanish with no indication of where they went.
+    const extra = {};
+
     let fired = false;
     switch (def.type) {
       case 'blast': fired = this._blast(def, origin, dir, emit); break;
       case 'shikigami': fired = this._shikigami(def, ctx, origin, dir, emit); break;
       case 'cleave':
       case 'sweep': fired = this._cone(def, ctx, origin, dir, emit); break;
-      case 'swap': fired = this._swap(def, ctx, origin, dir, emit); break;
+      case 'swap': fired = this._swap(def, ctx, origin, dir, emit, extra); break;
       default: fired = false;
     }
     if (!fired) return false;
@@ -270,15 +341,21 @@ export class CursedEnergy {
     this.energy -= def.cost;
     this._techReadyAt = now + def.cooldownMs;
 
+    // Every technique gets a flash where it was cast, on every screen. Without
+    // one, the projectile techniques have no author: a Divine Dog comes at you
+    // out of nowhere and you never learn which direction Megumi is in.
+    this._spawnCast(origin, this.sorcerer.color);
+
     // Relayed purely so other clients can draw and hear it. Projectile-based
-    // techniques already replicate through the PROJECTILE message, so this is
-    // the only way an instant one becomes visible to anybody else.
+    // techniques already replicate through the PROJECTILE message, but the cast
+    // itself — the flash, the sound, the slash arcs — only exists here.
     emit({
       type: 'technique',
       sorc: this.sorcererId,
       tech: def.type,
       origin: origin.toArray(),
       dir: dir.toArray(),
+      ...extra,
     });
     return true;
   }
@@ -373,13 +450,14 @@ export class CursedEnergy {
    * that's nobody, we blink to the ground we're looking at instead, so the
    * button is never dead.
    */
-  _swap(def, ctx, origin, dir, emit) {
+  _swap(def, ctx, origin, dir, emit, extra = {}) {
     const target = this._aimedPlayer(ctx, dir, origin, def.range);
 
     if (target) {
       const to = target.group.position.clone();
       this._spawnRing(ctx.player.position, this.sorcerer.color);
       this._spawnRing(to, this.sorcerer.color);
+      extra.to = to.toArray().map(round2);
       // We move ourselves; the server moves them, using the position it last
       // saw us in rather than anything we claim.
       ctx.player.teleport([to.x, to.y, to.z], ctx.player.yaw);
@@ -402,6 +480,7 @@ export class CursedEnergy {
     this._spawnRing(ctx.player.position, this.sorcerer.color);
     ctx.player.teleport([to.x, to.y, to.z], ctx.player.yaw);
     this._spawnRing(to, this.sorcerer.color);
+    extra.to = to.toArray().map(round2);
     this.audio?.teleport();
     return true;
   }
@@ -416,6 +495,8 @@ export class CursedEnergy {
     if (!this.domainReady(now)) return false;
 
     this.energy -= def.cost;
+    // Earned, and spent. You have to earn the next one all over again.
+    this.damageDealt = 0;
     this._domainReadyAt = now + def.cooldownMs;
 
     const at = ctx.player.position.clone();
@@ -436,6 +517,9 @@ export class CursedEnergy {
     }
 
     this._openDome(ctx.myId, def, at, this.sorcerer.color);
+    // The caster is sealed in too. That is not an oversight: a domain you can
+    // walk out of while your victim can't is not a domain, it's a trap.
+    this._seal(ctx.myId, def, at, ctx.player, now);
     this.audio?.domainOpen();
 
     emit({
@@ -477,6 +561,7 @@ export class CursedEnergy {
       const d = this.domain;
       if (ctx.player.dead || now >= d.endsAt) {
         this._closeDome(d.owner);
+        this._unseal(d.owner);
         this.domain = null;
         emit({ type: 'domain', open: false, sorc: this.sorcererId });
         this.audio?.domainClose();
@@ -502,6 +587,13 @@ export class CursedEnergy {
       }
     }
 
+    // --- barrier expiry ----------------------------------------------------
+    // A barrier can outlive its close message (dropped packet, owner
+    // disconnected mid-domain), and being permanently sealed into a circle of
+    // empty map is the worst possible failure here. So it carries its own
+    // deadline, exactly like the domes do.
+    if (this.barrier && now >= this.barrier.endsAt) this.barrier = null;
+
     // --- marks decay -------------------------------------------------------
     for (const [id, at] of this._marks) {
       if (now - at > CURSED.markWindowMs) this._marks.delete(id);
@@ -522,6 +614,11 @@ export class CursedEnergy {
     const def = d.def;
     if (!def.radius) return; // a self-buff ultimate has nobody to affect
 
+    // The damage radius is the barrier radius. If these ever disagreed you would
+    // get a domain that hurts people standing outside a wall they can see, or one
+    // that seals people in and then can't reach them.
+    const radius = this.domainRadius(def);
+
     const victims = [];
     for (const r of ctx.remotes) {
       if (r.dead) continue;
@@ -530,7 +627,7 @@ export class CursedEnergy {
       _a.copy(r.group.position);
       _a.y += PLAYER.height * 0.55;
       const dist = _a.distanceTo(d.centre);
-      if (dist > def.radius) continue;
+      if (dist > radius) continue;
       if (!def.sureHit && dist > 0.5 && this._occluded(d.centre, _a, dist)) continue;
 
       const victim = { id: r.id };
@@ -552,7 +649,7 @@ export class CursedEnergy {
 
   /** Chimera Shadow Garden: keep sending dogs while it's open. */
   _domainSpawn(d, ctx, emit) {
-    const near = this._nearestEnemy(ctx, d.def.radius);
+    const near = this._nearestEnemy(ctx, this.domainRadius(d.def));
     const origin = ctx.player.position.clone();
     origin.y += PLAYER.height * 0.6;
 
@@ -615,11 +712,20 @@ export class CursedEnergy {
     const sorc = getSorcerer(msg.sorc);
     const dist = listenerPos ? origin.distanceTo(listenerPos) : 0;
 
+    // Every technique, whatever kind it is, flashes where it was cast. This is
+    // the line that makes all six of them visible to everyone rather than just
+    // the three that happen to draw something of their own.
+    this._spawnCast(origin, sorc.color);
+
     if (msg.tech === 'cleave' || msg.tech === 'sweep') {
       this._spawnSlashes(origin, dir, sorc.technique, sorc.color);
       this.audio?.slash(origin.toArray(), dist);
     } else if (msg.tech === 'swap') {
+      // BOTH ends. A swap you only see one half of reads as somebody vanishing.
       this._spawnRing(origin, sorc.color);
+      if (Array.isArray(msg.to) && msg.to.length === 3) {
+        this._spawnRing(msg.to, sorc.color);
+      }
       this.audio?.teleport(origin.toArray(), dist);
     } else {
       this.audio?.curseCast(origin.toArray(), dist);
@@ -632,19 +738,86 @@ export class CursedEnergy {
    * The dome also expires on its own after the domain's duration, so a dropped
    * close message can't leave a permanent dome hanging over the map.
    */
-  remoteDomain(msg, listenerPos) {
+  remoteDomain(msg, listenerPos, player = null) {
     const sorc = getSorcerer(msg.sorc);
     const def = sorc.domain;
 
     if (!msg.open) {
       this._closeDome(msg.by);
+      this._unseal(msg.by);
       return null;
     }
 
     const at = new THREE.Vector3(...(msg.p ?? [0, 0, 0]));
     this._openDome(msg.by, def, at, sorc.color);
+    // Whether it caught us is decided HERE, on our own machine, from where we
+    // are standing right now — the same client-authoritative split as everything
+    // else. The caster tells us where the barrier is; we work out which side of
+    // it we're on.
+    const sealed = player ? this._seal(msg.by, def, at, player, performance.now()) : false;
     this.audio?.domainOpen(at.toArray(), listenerPos ? at.distanceTo(listenerPos) : 0);
-    return { sorc, def };
+    return { sorc, def, trapped: sealed && this.barrier?.inside === true };
+  }
+
+  // -------------------------------------------------------------------------
+  // The barrier
+  // -------------------------------------------------------------------------
+
+  /**
+   * Seal a domain, if it is the kind that seals.
+   *
+   * The barrier is a CYLINDER, not the sphere it is drawn as. A sphere has a
+   * fatal edge case: at 13.9m out of a 14m sphere the surface is only 1.67m
+   * overhead, which is under the 1.80m jump apex — so you could hop out at the
+   * rim, and the one thing a sealed domain must never be is escapable by
+   * accident. A cylinder is also what players read a dome on the ground as.
+   *
+   * @returns {boolean} whether a barrier is now in force
+   */
+  _seal(ownerId, def, centre, player, now) {
+    if (!def.sealed || !(def.radius > 0)) return false;
+
+    const radius = this.domainRadius(def);
+    const dx = player.position.x - centre.x;
+    const dz = player.position.z - centre.z;
+    const inside = Math.hypot(dx, dz) < radius;
+
+    // One barrier at a time. Two overlapping domains is rare enough that the
+    // newest simply wins; the alternative is a list, and being subject to two
+    // contradictory constraints at once has no correct resolution anyway.
+    this.barrier = {
+      owner: ownerId,
+      x: centre.x, z: centre.z,
+      radius,
+      inside,
+      endsAt: now + def.durationMs,
+    };
+    return true;
+  }
+
+  _unseal(ownerId) {
+    if (this.barrier?.owner === ownerId) this.barrier = null;
+  }
+
+  /**
+   * Is this world point hidden inside a sealed dome we are not in?
+   *
+   * Used to conceal nameplates. The dome is opaque, so bodies are occluded for
+   * free — but nameplates draw with `depthTest: false` so they can never clip
+   * into walls, which means they would float on top of a barrier you cannot see
+   * through and announce exactly who is inside it.
+   *
+   * @param {THREE.Vector3} point
+   */
+  concealsPoint(point) {
+    for (const dome of this._domes.values()) {
+      if (!dome.sealed) continue;
+      // If we're inside this dome ourselves, we can see everyone in it with us.
+      if (this.barrier?.owner === dome.owner && this.barrier.inside) continue;
+      const d = Math.hypot(point.x - dome.group.position.x, point.z - dome.group.position.z);
+      if (d < dome.radius) return true;
+    }
+    return false;
   }
 
   // -------------------------------------------------------------------------
@@ -655,6 +828,25 @@ export class CursedEnergy {
   // read as a barrier far better than anything with a texture.
   // -------------------------------------------------------------------------
 
+  /**
+   * Build a dome.
+   *
+   * A SEALED domain is two nested shells, and the split is the whole trick:
+   *
+   *   outer  FrontSide, opaque, near-black, and NOT fogged. From outside it is a
+   *          solid black wall. You cannot see who is in there, what they are
+   *          doing, or how much health they have left. Being unable to see in is
+   *          most of what makes a domain frightening from the outside.
+   *   inner  BackSide, faintly tinted. Whoever is trapped inside can still see
+   *          the fight they are trapped in — an opaque interior would just be a
+   *          black screen, and "you now cannot play for five seconds" is not a
+   *          mechanic. The blindness in `afflict` is what punishes them, and it
+   *          is on a timer they can walk out of.
+   *
+   * `fog: false` on both, so a domain across the map reads at any distance. Fog
+   * range is a per-map gameplay lever (FOUNDRY pulls it to 22m) and a domain
+   * fading into it would hide the single most important thing on the level.
+   */
   _openDome(ownerId, def, at, color) {
     this._closeDome(ownerId);
 
@@ -663,34 +855,66 @@ export class CursedEnergy {
 
     // A self-buff ultimate has no dome — it gets a tight aura instead, so Maki
     // switching on Split Soul is still legible to the person she's about to hit.
-    const radius = def.radius > 0 ? Math.min(def.radius, 26) : 1.6;
+    const sealed = !!def.sealed && def.radius > 0;
+    // The same clamp the barrier uses, so the black wall you can see is exactly
+    // the wall you cannot walk through. The 26m ceiling covers the unsealed case
+    // (Resonance is 400m and has no business being drawn at that size).
+    const radius = def.radius > 0
+      ? (sealed ? this.domainRadius(def) : Math.min(def.radius, 26))
+      : 1.6;
     const tint = new THREE.Color(color);
 
+    const parts = [];
+
+    if (sealed) {
+      const outer = new THREE.Mesh(this._shared.domeGeo, new THREE.MeshBasicMaterial({
+        color: 0x05040b, side: THREE.FrontSide, fog: false,
+      }));
+      outer.scale.setScalar(radius);
+      group.add(outer);
+      parts.push(outer);
+
+      // A rim in the sorcerer's colour, drawn over the black, so you can tell
+      // whose domain you are standing outside of.
+      const rim = new THREE.Mesh(this._shared.cageGeo, new THREE.MeshBasicMaterial({
+        color: tint, transparent: true, opacity: 0.5, wireframe: true,
+        blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
+      }));
+      rim.scale.setScalar(radius * 1.002);
+      group.add(rim);
+      parts.push(rim);
+    }
+
     const shell = new THREE.Mesh(this._shared.domeGeo, new THREE.MeshBasicMaterial({
-      color: tint, transparent: true, opacity: 0.1,
-      blending: THREE.AdditiveBlending, depthWrite: false,
+      color: tint, transparent: true, opacity: sealed ? 0.16 : 0.1,
+      blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
       side: THREE.BackSide, // seen from inside, which is where the victims are
     }));
-    shell.scale.setScalar(radius);
+    shell.scale.setScalar(radius * (sealed ? 0.99 : 1));
     group.add(shell);
+    parts.push(shell);
 
     const cage = new THREE.Mesh(this._shared.cageGeo, new THREE.MeshBasicMaterial({
       color: tint, transparent: true, opacity: 0.22, wireframe: true,
-      blending: THREE.AdditiveBlending, depthWrite: false,
+      blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
+      side: THREE.BackSide,
     }));
-    cage.scale.setScalar(radius * 0.985);
+    cage.scale.setScalar(radius * 0.97);
     group.add(cage);
+    parts.push(cage);
 
     const core = new THREE.PointLight(tint, def.radius > 0 ? 12 : 5, radius * 2.2, 2);
     group.add(core);
 
     this.scene.add(group);
     this._domes.set(ownerId, {
-      group, shell, cage, core, radius,
+      group, shell, cage, core, radius, parts, sealed,
       born: performance.now(),
       // Self-healing: even if the close message never arrives, this expires.
       expiresAt: performance.now() + def.durationMs + 500,
-      follow: def.follow !== false,
+      // A sealed domain never follows its caster: everyone it trapped would be
+      // dragged around behind them. sorcerers.js forbids the combination.
+      follow: !def.sealed && def.follow !== false,
       owner: ownerId,
     });
   }
@@ -700,8 +924,7 @@ export class CursedEnergy {
     if (!dome) return;
     this._domes.delete(ownerId);
     this.scene.remove(dome.group);
-    dome.shell.material.dispose();
-    dome.cage.material.dispose();
+    for (const part of dome.parts) part.material.dispose();
   }
 
   /** Keep domes on their owners, and animate the open/close. */
@@ -718,13 +941,16 @@ export class CursedEnergy {
       }
 
       // Snap open over 220ms, then breathe. The snap is most of what sells it.
+      //
+      // The whole group is scaled rather than each shell, so the black outer wall
+      // and the barrier it represents stay exactly the same size as each other.
+      // Scaling them independently is how you get a visible dome that people can
+      // walk through, or an invisible wall a metre outside the one they can see.
       const age = now - dome.born;
       const open = clamp01(age / 220);
       const breathe = 1 + Math.sin(age * 0.004) * 0.012;
-      dome.shell.scale.setScalar(dome.radius * open * breathe);
-      dome.cage.scale.setScalar(dome.radius * 0.985 * open * breathe);
+      dome.group.scale.setScalar(open * breathe);
       dome.cage.rotation.y += dt * 0.16;
-      dome.shell.material.opacity = 0.1 * open;
       dome.cage.material.opacity = (0.14 + 0.1 * Math.sin(age * 0.006)) * open;
     }
   }
@@ -759,6 +985,23 @@ export class CursedEnergy {
       this.scene.add(mesh);
       this._fx.push({ mesh, life: 0.22, maxLife: 0.22, kind: 'slash', grow: 1.06 });
     }
+  }
+
+  /**
+   * A brief flare at the point a technique was cast.
+   *
+   * Small, quick, and the same for every technique on purpose — it is not the
+   * effect, it is the attribution: somebody over there just used something.
+   */
+  _spawnCast(at, color) {
+    const mesh = new THREE.Sprite(new THREE.SpriteMaterial({
+      color: new THREE.Color(color), transparent: true, opacity: 0.95,
+      blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
+    }));
+    mesh.position.copy(at);
+    mesh.scale.setScalar(0.9);
+    this.scene.add(mesh);
+    this._fx.push({ mesh, life: 0.24, maxLife: 0.24, kind: 'cast', grow: 3.2 });
   }
 
   /** A flat expanding ring: teleports, at both ends. */
@@ -811,6 +1054,7 @@ export class CursedEnergy {
       const t = 1 - fx.life / fx.maxLife;
       fx.mesh.material.opacity = (1 - t) * (fx.kind === 'slash' ? 0.95 : 0.7);
       if (fx.kind === 'ring') fx.mesh.scale.setScalar(0.3 + t * fx.grow);
+      if (fx.kind === 'cast') fx.mesh.scale.setScalar(0.9 + t * fx.grow);
       if (fx.kind === 'slash') fx.mesh.scale.setScalar(1 + t * (fx.grow - 1));
       if (fx.kind === 'shell') {
         fx.mesh.scale.setScalar(fx.radius * (1 + t * 0.5));
@@ -838,6 +1082,7 @@ export class CursedEnergy {
   clearWorldEffects() {
     this.domain = null;
     this._buff = null;
+    this.barrier = null;
     for (const id of [...this._domes.keys()]) this._closeDome(id);
     for (const fx of this._fx) {
       this.scene.remove(fx.mesh);

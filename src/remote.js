@@ -151,6 +151,23 @@ export class RemotePlayer {
     this.nameplate = makeNameplate(this.name, this.color, this.sorcerer);
     this.nameplate.position.y = PLAYER.height + 0.42;
     this.group.add(this.nameplate);
+
+    /** Hidden behind a sealed domain wall we are outside of. */
+    this.concealed = false;
+  }
+
+  /**
+   * Inside a sealed domain we are not in.
+   *
+   * Their body is already occluded by the opaque barrier, but the nameplate draws
+   * with `depthTest: false` so it never clips into level geometry — which means it
+   * also never clips into a domain wall, and would happily float on top of one
+   * telling you who is behind it.
+   */
+  setConcealed(concealed) {
+    if (concealed === this.concealed) return;
+    this.concealed = concealed;
+    this.nameplate.visible = !concealed;
   }
 
   /**
@@ -169,6 +186,7 @@ export class RemotePlayer {
     this.nameplate.material.dispose();
     this.nameplate = makeNameplate(this.name, this.color, next);
     this.nameplate.position.y = PLAYER.height + 0.42;
+    this.nameplate.visible = !this.concealed;
     this.group.add(this.nameplate);
   }
 
@@ -276,6 +294,7 @@ export class RemotePlayer {
 
   /** Called once per frame from main with the camera, for nameplate fading. */
   updateNameplate(camera) {
+    if (this.concealed) return;
     const dist = this.group.position.distanceTo(camera.position);
     this.nameplate.material.opacity = THREE.MathUtils.clamp(1.6 - dist / 45, 0.15, 1);
 
