@@ -12,7 +12,8 @@
     "up:lan": "docker compose up -d --build arena",
     "logs": "docker compose logs -f",
     "down": "docker compose down",
-    "test:cursed": "node tools/test-cursed.js"
+    "test:cursed": "node tools/test-cursed.js",
+    "bot": "node tools/bot.js"
   },
   "dependencies": {
     "ws": "^8.18.0"
