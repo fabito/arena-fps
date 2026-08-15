@@ -21,7 +21,7 @@
 import { WebSocket } from 'ws';
 import {
   MSG, PROTOCOL_VERSION, CURSED, maxHitDamageFor, getSorcerer,
-  SORCERER_ORDER, SORCERERS,
+  SORCERER_ORDER, SORCERERS, RESPAWN_MS,
 } from '../src/shared.js';
 
 const PORT = Number(process.argv[2]) || 3000;
@@ -80,7 +80,12 @@ console.log('\nidentity');
 check(a.last(MSG.INIT)?.you?.sorc === 'gojo', 'INIT tells you which sorcerer you are');
 // Bravo's INIT, not Alpha's: Alpha said HELLO first, so at that moment there was
 // nobody else `ready` to describe.
-check(b.last(MSG.INIT)?.players?.[0]?.sorc === 'gojo', 'INIT carries everyone else\'s sorcerer');
+//
+// Looked up BY ID rather than by index. Running twice against the same server can
+// leave a straggler from the previous run still in the list for a moment, and an
+// index-based assertion turns that into a phantom failure - which it did.
+check(b.last(MSG.INIT)?.players?.find((p) => p.id === a.id)?.sorc === 'gojo',
+  'INIT carries everyone else\'s sorcerer');
 check(a.last(MSG.JOIN)?.player?.sorc === 'todo', 'JOIN carries a sorcerer');
 check(a.last(MSG.SCORES)?.scores?.every((s) => s.sorc), 'the scoreboard carries sorcerers');
 
@@ -161,27 +166,48 @@ a.moveTo([0, 0, 0]);
 await wait(120);
 
 console.log('\nchanging character');
+// A character change is QUEUED and takes effect on the next spawn. Testing that
+// it "works" by sending PICK and looking for an immediate SORCERER is exactly the
+// hole a real bug walked through: the rule was enforced correctly and the client
+// still couldn't use it, because it sent its pick from the SPAWNED handler and the
+// server cleared `dead` before broadcasting SPAWNED. So this walks the whole
+// path - pick while dead, then wait for the respawn the SERVER owns.
 b.clear();
 a.clear();
 b.send(MSG.PICK, { sorc: 'maki' });
-await wait(150);
-check(!a.last(MSG.SORCERER), 'a living player cannot swap character (no cooldown dodging)');
+await wait(200);
+check(!a.last(MSG.SORCERER),
+  'a pick by a living player does not take effect immediately (no cooldown dodging)');
 
-// Now kill Bravo so the pick becomes legal.
 b.send(MSG.DIED, { by: a.id, headshot: false });
 await wait(150);
 a.clear();
 b.send(MSG.PICK, { sorc: 'maki' });
-await wait(150);
-check(a.last(MSG.SORCERER)?.sorc === 'maki', 'a dead player may choose their next character');
+await wait(200);
+check(!a.last(MSG.SORCERER), 'nor does one made while dead - it is queued, not applied');
+
+// The server owns respawn timing, so wait it out.
+await wait(RESPAWN_MS + 400);
+check(a.last(MSG.SORCERER)?.sorc === 'maki',
+  'the queued character lands when the server respawns them');
 check(a.last(MSG.SORCERER)?.id === b.id, 'and everyone is told whose avatar changed');
 check(a.last(MSG.SCORES)?.scores?.find((s) => s.id === b.id)?.sorc === 'maki',
   'the scoreboard follows');
 
+// ...and the damage cap follows the character, which is what the bug broke. Maki
+// hits far harder than Gojo, so the server must now trust Bravo with more.
+b.clear();
+b.send(MSG.CURSE, { target: a.id, amount: 99_999 });
+await wait(200);
+check(a.last(MSG.AFFLICTED)?.amount === maxHitDamageFor('maki'),
+  `the damage cap follows the new character (${maxHitDamageFor('maki')}, not Todo's ${maxHitDamageFor('todo')})`);
+
 a.clear();
 b.send(MSG.PICK, { sorc: 'nonexistent' });
-await wait(150);
-check(!a.last(MSG.SORCERER), 'an unknown character is ignored rather than applied');
+b.send(MSG.DIED, { by: a.id, headshot: false });
+await wait(RESPAWN_MS + 400);
+check(a.last(MSG.SORCERER) === undefined || a.last(MSG.SORCERER)?.sorc !== 'nonexistent',
+  'an unknown character is ignored rather than applied');
 
 console.log('\nrelays');
 // Wait for Bravo's server-owned respawn before testing anything that requires

@@ -240,6 +240,8 @@ function startRound(mapId) {
     c.kills = 0;
     c.deaths = 0;
     c.flags = 0;
+    // A new round is a spawn, so a queued character change lands here too.
+    applyPendingSorcerer(c);
   });
 
   broadcast(MSG.MAP, {
@@ -321,6 +323,25 @@ function scoreboard() {
       kills: c.kills, deaths: c.deaths,
     }))
     .sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
+}
+
+/**
+ * Apply a queued character choice. Called at the only moment a change is legal:
+ * the instant the player spawns.
+ *
+ * Broadcasting from here rather than from the PICK handler is what keeps the
+ * server's view and the client's view in step — both change the character at
+ * spawn, so they cannot disagree about who is playing whom.
+ *
+ * @returns {boolean} whether anything changed
+ */
+function applyPendingSorcerer(client) {
+  const next = client.nextSorc;
+  client.nextSorc = null;
+  if (!next || next === client.sorc) return false;
+  client.sorc = next;
+  broadcast(MSG.SORCERER, { id: client.id, sorc: client.sorc });
+  return true;
 }
 
 function sanitizeName(raw) {
@@ -438,6 +459,8 @@ wss.on('connection', (ws, req) => {
     kills: 0,
     deaths: 0,
     ready: false,
+    /** A queued character change, applied the next time they spawn. */
+    nextSorc: null,
     lastSeen: Date.now(),
     lastShotAt: 0,
     weapon: weaponCode('rifle'),
@@ -495,18 +518,26 @@ wss.on('connection', (ws, req) => {
       }
 
       /**
-       * A character choice for their next life.
+       * A character choice for their next life. QUEUED, not applied.
        *
-       * Only honoured while they are dead, which is the same rule the client
-       * enforces. Allowing it mid-fight would let someone change out from under
-       * the person shooting at them, and would reset cooldowns for free.
+       * The rule being enforced is "a change takes effect when you spawn", and
+       * the server is the only thing that knows when that is — so it holds the
+       * choice and applies it itself, in `applyPendingSorcerer()` below.
+       *
+       * This used to apply immediately and reject anything from a client that
+       * wasn't currently dead, which looked equivalent and was not: the client
+       * sends its pick from the SPAWNED handler, and the server sets
+       * `dead = false` *before* broadcasting SPAWNED. So the pick always arrived
+       * a moment too late and was silently thrown away. The client changed
+       * character and the server didn't, which meant everyone else drew the wrong
+       * sorcerer and — worse — validateHit() sized its damage cap against the
+       * wrong one, quietly clamping a legitimate 248 Nobara headshot to Gojo's
+       * 199. Queueing removes the race instead of trying to win it.
        */
       case MSG.PICK: {
-        if (!client.ready || !client.dead) return;
-        if (!isSorcererId(msg.sorc) || msg.sorc === client.sorc) return;
-        client.sorc = msg.sorc;
-        broadcast(MSG.SORCERER, { id: client.id, sorc: client.sorc });
-        broadcast(MSG.SCORES, { scores: scoreboard() });
+        if (!client.ready) return;
+        if (!isSorcererId(msg.sorc)) return;
+        client.nextSorc = msg.sorc;
         break;
       }
 
@@ -711,6 +742,11 @@ wss.on('connection', (ws, req) => {
           client.dead = false;
           client.pos = [...spawn.pos];
           client.yaw = spawn.yaw;
+          // Before SPAWNED, so nobody draws the reappearing avatar as the
+          // character it just stopped being.
+          if (applyPendingSorcerer(client)) {
+            broadcast(MSG.SCORES, { scores: scoreboard() });
+          }
           broadcast(MSG.SPAWNED, { id: client.id, pos: client.pos, yaw: client.yaw });
         }, RESPAWN_MS);
 

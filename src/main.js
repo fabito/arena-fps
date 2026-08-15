@@ -165,10 +165,13 @@ const state = {
 // ---------------------------------------------------------------------------
 
 /**
+ * Rewire the client for a character. Purely local — telling the server is
+ * `queueSorcerer`'s job, and it does it while we're still dead so the server can
+ * apply the change on the same spawn we do.
+ *
  * @param {string} id
- * @param {boolean} [announce] tell the server, so others can redraw our avatar
  */
-function applySorcerer(id, announce = false) {
+function applySorcerer(id) {
   const sorc = cursed.setSorcerer(id);
   state.sorcererId = sorc.id;
   state.pendingSorcererId = sorc.id;
@@ -180,21 +183,26 @@ function applySorcerer(id, announce = false) {
   hud.setLoadout(weapon.slots);
   hud.setSelect(sorc.id);
   hud.setHealth(player.health, player.maxHealth);
-
-  if (announce) net.pick(sorc.id);
   return sorc;
 }
 
 /**
  * Queue a character for our next life.
  *
- * Only legal while dead: swapping mid-fight would let you dodge a cooldown by
+ * Only offered while dead: swapping mid-fight would let you dodge a cooldown by
  * changing character, and would mean the avatar everyone else is shooting at
  * changed weapons underneath them.
+ *
+ * The server is told NOW, while we're still dead — not when we respawn. It holds
+ * the choice and applies it at the spawn itself. Sending it from the SPAWNED
+ * handler instead is a race the client always loses: the server clears `dead`
+ * before it broadcasts SPAWNED, so the pick arrived a moment too late and was
+ * silently discarded. The client changed character and the server didn't.
  */
 function queueSorcerer(id) {
   if (!isSorcererId(id) || !player.dead) return false;
   state.pendingSorcererId = id;
+  net.pick(id);
   audio.uiClick();
   return true;
 }
@@ -602,9 +610,11 @@ net.on(MSG.KILL, (msg) => {
 net.on(MSG.SPAWNED, (msg) => {
   if (msg.id === state.myId) {
     // The character we queued while dead takes effect here, and this is the only
-    // place it can: it changes our health pool and our weapons.
+    // place it can: it changes our health pool and our weapons. The server was
+    // told at queue time and is applying it on this same spawn, so there is
+    // nothing to announce.
     if (state.pendingSorcererId !== state.sorcererId) {
-      applySorcerer(state.pendingSorcererId, true);
+      applySorcerer(state.pendingSorcererId);
     }
     player.respawn(msg.pos, msg.yaw);
     weapon.resetForSpawn();
@@ -636,7 +646,7 @@ net.on(MSG.MAP, (msg) => {
   for (const [id, x, y, z, yaw] of msg.players ?? []) {
     if (id === state.myId) {
       if (state.pendingSorcererId !== state.sorcererId) {
-        applySorcerer(state.pendingSorcererId, true);
+        applySorcerer(state.pendingSorcererId);
       }
       player.respawn([x, y, z], yaw);
       weapon.resetForSpawn();

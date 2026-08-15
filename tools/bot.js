@@ -1,13 +1,32 @@
 // ---------------------------------------------------------------------------
 // tools/bot.js   —   node tools/bot.js   (npm run bot)
 //
-// A scripted opponent, so the arena isn't empty when you're testing alone.
+// Practice dummies, and optionally a scripted opponent, so the arena isn't empty
+// when you're testing alone.
 //
-//   npm run bot                        one bot on localhost:3000
-//   npm run bot -- -n 3                three of them
-//   npm run bot -- --sorcerer sukuna   pick who they play
-//   npm run bot -- --passive           a moving target that never fights back
-//   npm run bot -- --port 3123 --name Dummy
+//   npm run bot                        three dummies on localhost:3000
+//   npm run bot -- --wander            they walk around, still won't fight
+//   npm run bot -- --fight             a real opponent that shoots back
+//   npm run bot -- -n 6 --fight        one of each sorcerer, all fighting
+//   npm run bot -- --port 3123 --name Target
+//
+// ---------------------------------------------------------------------------
+// THREE MODES
+//
+//   dummy   (default)  stands where the server spawned it. Never moves, never
+//                      fights, and NEVER DIES — it soaks damage indefinitely and
+//                      reports every hit it takes. This is the one you want for
+//                      measuring damage and for earning a domain, because the
+//                      damage gate needs 180-280 dealt and a target that dies at
+//                      100 makes you chase a respawn every two seconds.
+//   --wander           moves, doesn't fight. A target that isn't standing still.
+//   --fight            the full opponent: shoots, uses its technique, and opens
+//                      its domain once it has earned one.
+//
+// An immortal dummy is not a cheat bolted on the side — it falls straight out of
+// the netcode. "The victim decides when it dies" is the actual rule here (see the
+// header of server.js), and a dummy simply decides never to. The server tracks
+// death only from the DIED message it never sends.
 //
 // It is an ORDINARY CLIENT. It speaks the same protocol as the browser, gets no
 // special treatment from the server, and is subject to the same validation — the
@@ -56,7 +75,7 @@ import {
  * Options take a value unless they're in `FLAGS`; anything left over is a
  * positional, so `node tools/bot.js 3123` still works.
  */
-const FLAGS = new Set(['passive', 'verbose', 'help']);
+const FLAGS = new Set(['dummy', 'wander', 'fight', 'passive', 'verbose', 'help']);
 
 function parseArgs(argv) {
   const opts = {};
@@ -86,20 +105,31 @@ if (opts.help) {
   console.log(`
 usage: npm run bot [-- options]
 
+  (default)       DUMMIES: stand still, never fight, never die
+  --wander        they move around, but still don't fight back
+  --fight         a real opponent: shoots, uses techniques, opens domains
+
   --port N        server port                       (default 3000)
-  -n N            how many bots                     (default 1)
+  -n N            how many                          (default 3)
   --name NAME     name them, numbered if more than one
   --sorcerer ID   ${SORCERER_ORDER.join(' | ')}
-                  (default: one of each, in order)
-  --passive       a moving target that never fights back
-  --verbose       log every technique and domain
+  --verbose       log every hit taken, technique and domain
 `);
   process.exit(0);
 }
 
 const PORT = Number(opts.port ?? positional[0] ?? 3000);
-const COUNT = Math.max(1, Number(opts.n ?? 1));
-const PASSIVE = !!opts.passive;
+/**
+ * Dummies are the default, and three of them is the useful number: enough to
+ * have one in front of you wherever you are on the map.
+ */
+const COUNT = Math.max(1, Number(opts.n ?? 3));
+
+/** 'dummy' | 'wander' | 'fight'. `--passive` is the old name for --wander. */
+const MODE = opts.fight ? 'fight'
+  : (opts.wander || opts.passive) ? 'wander'
+    : 'dummy';
+
 const BASE_NAME = opts.name ?? null;
 const SORCERER = opts.sorcerer ?? null;
 const VERBOSE = !!opts.verbose;
@@ -109,7 +139,18 @@ if (!Number.isFinite(PORT) || PORT <= 0 || !Number.isFinite(COUNT)) {
   process.exit(1);
 }
 
-const NAMES = ['Yuji', 'Nanami', 'Panda', 'Inumaki', 'Toge', 'Nobara', 'Mei', 'Choso'];
+const NAMES = ['Yuji', 'Nanami', 'Panda', 'Inumaki', 'Toge', 'Kento', 'Mei', 'Choso'];
+
+/**
+ * A dummy plays Megumi unless told otherwise, for one reason: his
+ * `stats.damageTaken` is exactly 1. Gojo's Infinity would quietly eat 22% of
+ * every number you were trying to measure, and Sukuna would inflate them by 8%.
+ *
+ * (The figure a dummy REPORTS is the attacker's claim as the server passed it,
+ * which is before any reduction anyway — but there is no reason to put a
+ * confusing multiplier anywhere near a measuring instrument.)
+ */
+const NEUTRAL_SORCERER = 'megumi';
 
 // ---------------------------------------------------------------------------
 // Geometry — the same rules player.js uses, in plain numbers
@@ -215,6 +256,9 @@ class Bot {
     this.lastTechAt = 0;
     this.domainReadyAt = 0;
     this.damageDealt = 0;
+    /** What has been done TO us, for measuring weapons against a dummy. */
+    this.damageTaken = 0;
+    this.hits = 0;
     /** Our own domain, while it's open. */
     this.domain = null;
 
@@ -265,7 +309,8 @@ class Bot {
         for (const p of msg.players) this.others.set(p.id, { pos: p.pos, dead: !!p.dead });
         console.log(
           `[bot] ${this.name} joined as #${this.id} playing ${this.sorcerer.name}`
-          + ` on ${this.map.name}`,
+          + ` on ${this.map.name}`
+          + (MODE === 'dummy' ? ` — standing at ${this.pos.map(r2).join(', ')}` : ''),
         );
         // Only start simulating once we know where we are.
         this._timer = setInterval(() => this._tick(), TICK_MS);
@@ -299,7 +344,7 @@ class Bot {
         break;
 
       case MSG.DAMAGED:
-        this._takeDamage(msg.amount, msg.by);
+        this._takeDamage(msg.amount, msg.by, !!msg.headshot);
         break;
 
       // A cursed technique landed on us. Status effects are ignored (a bot has
@@ -345,15 +390,43 @@ class Bot {
     this.damageDealt = 0;
     this.domain = null;
     this.waypoint = null;
+    // Deliberately NOT resetting damageTaken: on a map change a dummy is moved to
+    // a new spawn, and a running total that survives it is more useful than one
+    // that silently restarts halfway through a measurement.
   }
 
-  _takeDamage(amount, by) {
+  /**
+   * @param {number} amount as the server let it through: the attacker's claim,
+   *   capped against their sorcerer, BEFORE our own damage reduction. So it is
+   *   the number to report if you're measuring a weapon.
+   * @param {number} by attacker id
+   * @param {boolean} [headshot]
+   */
+  _takeDamage(amount, by, headshot = false) {
     if (this.dead) return;
+
+    this.damageTaken += amount;
+    this.hits++;
+    if (VERBOSE) {
+      console.log(
+        `[bot] ${this.name} took ${amount}${headshot ? ' HEADSHOT' : ''}`
+        + ` from #${by}  (${this.hits} hits, ${this.damageTaken} total)`,
+      );
+    }
+
+    // A dummy is immortal, and this is the whole of it. "The victim decides when
+    // it dies" is the real rule in this netcode, so a dummy decides never: it
+    // never sends DIED, and the server only learns about death from that message.
+    //
+    // Worth it because the damage gate on a domain needs 180-280 dealt. A target
+    // that dies at 100 health means chasing a respawn every two seconds, and you
+    // spend the session hunting rather than testing.
+    if (MODE === 'dummy') return;
+
     const taken = Math.max(1, Math.round(amount * this.sorcerer.stats.damageTaken));
     this.health -= taken;
     if (this.health > 0) return;
 
-    // The victim decides when it dies, same as any client.
     this.dead = true;
     this.health = 0;
     this.domain = null;
@@ -369,8 +442,10 @@ class Bot {
     const now = Date.now();
 
     if (!this.dead) {
-      this._move();
-      if (!PASSIVE) {
+      // A dummy stays exactly where the server put it. It still has to send
+      // STATE every tick, or the server drops it as a dead connection after 15s.
+      if (MODE !== 'dummy') this._move();
+      if (MODE === 'fight') {
         this._fight(now);
         this._runDomain(now);
       }
@@ -760,9 +835,17 @@ if (SORCERER && !isSorcererId(SORCERER)) {
   process.exit(1);
 }
 
+const BLURB = {
+  dummy: 'standing still, never fighting, never dying',
+  wander: 'wandering, but they will not fight back',
+  fight: 'fighting back',
+};
+
 console.log(
-  `\nspawning ${COUNT} bot${COUNT === 1 ? '' : 's'} on localhost:${PORT}`
-  + `${PASSIVE ? ' (passive: they will not fight back)' : ''}\n`,
+  `\n${COUNT} ${MODE === 'dummy' ? 'dummy' : 'bot'}${COUNT === 1 ? '' : 's'}`
+  + ` on localhost:${PORT} — ${BLURB[MODE]}\n`
+  + (MODE === 'dummy' ? '  hit one to see the damage it took, with --verbose\n' : '')
+  + (MODE === 'dummy' ? '  --wander to make them move, --fight to make them dangerous\n' : ''),
 );
 
 const bots = [];
@@ -770,11 +853,17 @@ for (let i = 0; i < COUNT; i++) {
   // Stagger the joins. Everyone arriving in the same millisecond is a fine
   // stress test and a poor way to watch anything.
   setTimeout(() => {
+    const fallbackName = MODE === 'dummy'
+      ? `Dummy${COUNT > 1 ? i + 1 : ''}`
+      : NAMES[i % NAMES.length];
+
     bots.push(new Bot({
-      name: BASE_NAME ? (COUNT > 1 ? `${BASE_NAME}${i + 1}` : BASE_NAME) : NAMES[i % NAMES.length],
-      // Spread them across the roster unless told otherwise, so you get to see
-      // several different techniques used at you.
-      sorcerer: SORCERER ?? SORCERER_ORDER[i % SORCERER_ORDER.length],
+      name: BASE_NAME ? (COUNT > 1 ? `${BASE_NAME}${i + 1}` : BASE_NAME) : fallbackName,
+      // Fighters spread across the roster, so you get to see several different
+      // techniques used at you. Dummies all take the neutral one — varying their
+      // damage reduction would only make the numbers harder to read.
+      sorcerer: SORCERER
+        ?? (MODE === 'dummy' ? NEUTRAL_SORCERER : SORCERER_ORDER[i % SORCERER_ORDER.length]),
     }));
   }, i * 400);
 }
