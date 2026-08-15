@@ -1,8 +1,16 @@
 // ---------------------------------------------------------------------------
 // weapon.js
 //
-// The player's loadout: six weapons, switching, per-weapon ammo, reloads,
-// scoping, and the firing logic for both hitscan and projectile weapons.
+// The player's loadout: switching, per-weapon ammo, reloads, scoping, and the
+// firing logic for both hitscan and projectile weapons.
+//
+// SLOTS BELONG TO THE SORCERER, NOT TO THE WEAPON.
+//
+// Each sorcerer carries two of the seven weapons (see `loadout` in
+// sorcerers.js), so "slot 1" is Maki's cursed tool and Nobara's sniper. That is
+// why nothing here reads `WEAPONS[id].slot` any more: a slot is a position in
+// `this.slots`, and WEAPON_ORDER survives only as the WIRE CODE for a weapon,
+// which still has to be global because two players' slot 1 differ.
 //
 // Everything here is driven by the WEAPONS table in shared.js. There are no
 // per-weapon branches in the firing code — only in `_buildViewModel`, where the
@@ -23,21 +31,30 @@ export class Loadout {
    * @param {THREE.PerspectiveCamera} camera
    * @param {THREE.Scene} scene world scene, for tracers and decals
    * @param {THREE.Mesh[]} worldMeshes static geometry that stops bullets
+   * @param {string[]} [slots] the weapons this character carries, in key order
    */
-  constructor(camera, scene, worldMeshes) {
+  constructor(camera, scene, worldMeshes, slots = ['rifle', 'smg']) {
     this.camera = camera;
     this.scene = scene;
     this.worldMeshes = worldMeshes;
 
+    /** @type {string[]} what we carry; index + 1 is the number key. */
+    this.slots = slots.filter((id) => WEAPONS[id]);
+
+    /**
+     * Damage multipliers from the sorcerer's passive and ultimate. Plain fields,
+     * written by main.js each frame, so the firing code below stays unaware that
+     * cursed energy exists at all.
+     */
+    this.damageScale = 1;
+    this.headshotScale = 1;
+
     /** @type {Record<string,{mag:number,reserve:number}>} */
     this.ammo = {};
-    for (const id of WEAPON_ORDER) {
-      const def = WEAPONS[id];
-      this.ammo[id] = { mag: def.magazine, reserve: def.reserve };
-    }
+    for (const id of WEAPON_ORDER) this.ammo[id] = freshAmmo(id);
 
-    this.currentId = WEAPON_ORDER[0];
-    this.previousId = WEAPON_ORDER[1];
+    this.currentId = this.slots[0];
+    this.previousId = this.slots[1] ?? this.slots[0];
 
     this.reloading = false;
     this.reloadEndsAt = 0;
@@ -86,12 +103,12 @@ export class Loadout {
   get def() { return WEAPONS[this.currentId]; }
   get mag() { return this.ammo[this.currentId].mag; }
   get reserve() { return this.ammo[this.currentId].reserve; }
-  get isEmpty() { return this.mag === 0; }
+  get isEmpty() { return !this.def.melee && this.mag === 0; }
   get canScope() { return !!this.def.scope; }
   get busy() { return this.switching || this.reloading; }
 
-  /** True if this weapon has nothing left anywhere. */
-  get isDry() { return this.mag === 0 && this.reserve === 0; }
+  /** True if this weapon has nothing left anywhere. Melee never runs out. */
+  get isDry() { return !this.def.melee && this.mag === 0 && this.reserve === 0; }
 
   /** Current spread in radians, accounting for the scope. */
   get spread() {
@@ -104,9 +121,21 @@ export class Loadout {
   // Switching
   // -------------------------------------------------------------------------
 
+  /**
+   * Replace what we're carrying. Called when a sorcerer is chosen, which is
+   * always between lives — never mid-fight.
+   * @param {string[]} slots
+   */
+  setSlots(slots) {
+    const next = slots.filter((id) => WEAPONS[id]);
+    if (next.length === 0) return;
+    this.slots = next;
+    this.resetForSpawn();
+  }
+
   /** @returns {boolean} whether a switch actually started */
   switchTo(id, now = performance.now()) {
-    if (!WEAPONS[id] || id === this.currentId || this.switching) return false;
+    if (!this.slots.includes(id) || id === this.currentId || this.switching) return false;
 
     this.previousId = this.currentId;
     this._pendingId = id;
@@ -121,16 +150,17 @@ export class Loadout {
     return true;
   }
 
+  /** @param {number} slot 1-based, and within THIS character's kit. */
   selectSlot(slot, now) {
-    const id = WEAPON_ORDER.find((k) => WEAPONS[k].slot === slot);
+    const id = this.slots[slot - 1];
     return id ? this.switchTo(id, now) : false;
   }
 
   /** Mouse wheel. Skips nothing — empty weapons are still selectable. */
   cycle(direction, now) {
-    const i = WEAPON_ORDER.indexOf(this.currentId);
-    const n = WEAPON_ORDER.length;
-    const next = WEAPON_ORDER[(i + (direction > 0 ? 1 : -1) + n) % n];
+    const i = this.slots.indexOf(this.currentId);
+    const n = this.slots.length;
+    const next = this.slots[(i + (direction > 0 ? 1 : -1) + n) % n];
     return this.switchTo(next, now);
   }
 
@@ -178,7 +208,7 @@ export class Loadout {
     const def = this.def;
 
     if (this.switching || this.reloading) { this._freshPress = false; return null; }
-    if (this.mag <= 0) { this._freshPress = false; return null; }
+    if (!def.melee && this.mag <= 0) { this._freshPress = false; return null; }
     if (now - this._lastShotAt < shotInterval(def)) return null;
 
     // Semi-auto requires a fresh click; full-auto fires while held.
@@ -188,7 +218,7 @@ export class Loadout {
     }
 
     this._lastShotAt = now;
-    this.ammo[this.currentId].mag--;
+    if (!def.melee) this.ammo[this.currentId].mag--;
 
     this._kick = def.kind === 'projectile' ? 0.1 : 0.045 + def.recoilKick;
     this._climb = 0.035 + def.recoilKick;
@@ -271,7 +301,11 @@ export class Loadout {
         if (targetId !== undefined) {
           const headshot = hit.object.userData.hitZone === 'head';
           const mult = falloffMultiplier(def, hit.distance);
-          const dmg = def.damage * (headshot ? def.headshotMultiplier : 1) * mult;
+          // The sorcerer's multipliers land here and nowhere else, so every
+          // weapon inherits them without knowing they exist.
+          const dmg = def.damage
+            * (headshot ? def.headshotMultiplier * this.headshotScale : 1)
+            * mult * this.damageScale;
 
           // Aggregate per victim: one shotgun blast should be ONE damage
           // message, not nine.
@@ -321,7 +355,7 @@ export class Loadout {
   // -------------------------------------------------------------------------
 
   startReload(now = performance.now()) {
-    if (this.reloading || this.switching) return false;
+    if (this.reloading || this.switching || this.def.melee) return false;
     const a = this.ammo[this.currentId];
     if (a.mag >= this.def.magazine) return false;
     if (a.reserve <= 0) return false;
@@ -417,13 +451,10 @@ export class Loadout {
   }
 
   resetForSpawn() {
-    for (const id of WEAPON_ORDER) {
-      const def = WEAPONS[id];
-      this.ammo[id] = { mag: def.magazine, reserve: def.reserve };
-    }
+    for (const id of WEAPON_ORDER) this.ammo[id] = freshAmmo(id);
     this.viewModels[this.currentId].visible = false;
-    this.currentId = WEAPON_ORDER[0];
-    this.previousId = WEAPON_ORDER[1];
+    this.currentId = this.slots[0];
+    this.previousId = this.slots[1] ?? this.slots[0];
     this.viewModels[this.currentId].visible = true;
     this.reloading = false;
     this.switching = false;
@@ -565,6 +596,24 @@ export class Loadout {
     let muzzleZ = -0.74;
 
     switch (id) {
+      // A cursed tool: a dark three-section staff held across the view. It has
+      // no barrel, so its "muzzle" flash sits at the head of the weapon, where
+      // it reads as an impact rather than as a shot.
+      case 'cursedtool': {
+        const shaft = new THREE.MeshStandardMaterial({
+          color: 0x2b2f36, roughness: 0.55, metalness: 0.45,
+        });
+        const band = new THREE.MeshStandardMaterial({
+          color: 0xb9c2cc, roughness: 0.3, metalness: 0.8,
+        });
+        add(cyl(0.035, 0.5, 8), shaft, 0, -0.02, -0.1, Math.PI / 2);
+        add(cyl(0.042, 0.05, 8), band, 0, -0.02, -0.3, Math.PI / 2);
+        add(cyl(0.03, 0.34, 8), shaft, 0.02, 0.04, -0.5, Math.PI / 2.4);
+        add(cyl(0.05, 0.04, 8), band, 0, -0.02, 0.13, Math.PI / 2);
+        muzzleZ = -0.62;
+        break;
+      }
+
       case 'rifle':
         add(box(0.09, 0.1, 0.42), metal, 0, 0, -0.2);
         add(cyl(0.017, 0.34), metal, 0, 0.012, -0.55, Math.PI / 2);
@@ -643,9 +692,26 @@ export class Loadout {
       ? new THREE.Vector3(0.22, -0.2, -0.85)
       : id === 'grenade'
         ? new THREE.Vector3(0.26, -0.24, -0.6)
-        : new THREE.Vector3(0.26, -0.2, -1.0);
+        : id === 'cursedtool'
+          ? new THREE.Vector3(0.3, -0.26, -0.8)
+          : new THREE.Vector3(0.26, -0.2, -1.0);
     g.userData.rest = rest;
     g.scale.setScalar(0.7);
     return g;
   }
+}
+
+/**
+ * A full load for one weapon.
+ *
+ * Melee gets Infinity rather than a large number, so that every existing check
+ * (`mag === 0`, `mag >= magazine`, `reserve <= 0`) reaches the right answer with
+ * no extra branches. The HUD is the only place that has to render it, and it
+ * prints an infinity sign.
+ */
+function freshAmmo(id) {
+  const def = WEAPONS[id];
+  return def.melee
+    ? { mag: Infinity, reserve: Infinity }
+    : { mag: def.magazine, reserve: def.reserve };
 }

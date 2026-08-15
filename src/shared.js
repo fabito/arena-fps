@@ -8,9 +8,15 @@
 // map layout, damage numbers, network message names, tick rates.
 // ---------------------------------------------------------------------------
 
+import {
+  MAX_DAMAGE_SCALE, MAX_TECHNIQUE_DAMAGE, MAX_CURSE_RANGE,
+  honestDamageScale, getSorcerer as _getSorcerer,
+} from './sorcerers.js';
+
 // Bump this whenever the wire format changes; the server refuses mismatched
 // clients so nobody plays half a protocol. v2 added maps, rounds and voting.
-export const PROTOCOL_VERSION = 2;
+// v3 added sorcerers: cursed techniques, domains and status effects.
+export const PROTOCOL_VERSION = 3;
 
 /** How often clients push their state, and the server rebroadcasts snapshots. */
 export const TICK_HZ = 20;
@@ -67,6 +73,23 @@ export const PLAYER = {
 const falloff = (start, end, min) => ({ start, end, min });
 
 export const WEAPONS = {
+  // A cursed tool. Hitscan with a 3.4m range is how you write melee without a
+  // second code path: the ray simply can't reach anything far away.
+  //
+  // `melee: true` means "no ammunition anywhere" — no magazine, no reserve, no
+  // reload. Every place that counts rounds checks this flag first.
+  cursedtool: {
+    id: 'cursedtool', name: 'CURSED TOOL', slot: 1, kind: 'hitscan',
+    melee: true,
+    damage: 62, pellets: 1, headshotMultiplier: 1.6,
+    roundsPerMinute: 130, automatic: true,
+    magazine: 0, reserve: 0, reloadMs: 0,
+    range: 3.4, spread: 0.02, recoilKick: 0.03,
+    switchMs: 280,
+    falloff: falloff(3.4, 3.4, 1), // nothing to fall off over
+    sound: { level: 0.5, body: 2400, thump: [260, 90], dur: 0.06, crack: 0.12 },
+  },
+
   rifle: {
     id: 'rifle', name: 'RIFLE', slot: 1, kind: 'hitscan',
     damage: 22, pellets: 1, headshotMultiplier: 2,
@@ -137,13 +160,28 @@ export const WEAPONS = {
   },
 };
 
-/** Slot order, and what you spawn carrying. */
-export const WEAPON_ORDER = ['rifle', 'smg', 'shotgun', 'sniper', 'rocket', 'grenade'];
+/**
+ * Every weapon in the game, in a stable order.
+ *
+ * This is NOT what you spawn carrying any more — each sorcerer has its own
+ * short `loadout` (see sorcerers.js) and the number keys map to that, not to
+ * this list. What this order still owns is the WIRE CODE for a weapon: index
+ * plus one. Two players holding "slot 1" are holding different weapons, so the
+ * snapshot has to carry something global.
+ */
+export const WEAPON_ORDER = [
+  'cursedtool', 'rifle', 'smg', 'shotgun', 'sniper', 'rocket', 'grenade',
+];
 
-/** @returns {object|null} */
-export function weaponForSlot(slot) {
-  const id = WEAPON_ORDER.find((k) => WEAPONS[k].slot === slot);
-  return id ? WEAPONS[id] : null;
+/** Weapon -> small integer for the snapshot. */
+export function weaponCode(id) {
+  const i = WEAPON_ORDER.indexOf(id);
+  return i < 0 ? 1 : i + 1;
+}
+
+/** ...and back. Unknown codes fall back to the rifle rather than throwing. */
+export function weaponFromCode(code) {
+  return WEAPON_ORDER[(code | 0) - 1] ?? 'rifle';
 }
 
 /** Milliseconds between shots for a weapon. */
@@ -172,6 +210,45 @@ export function falloffMultiplier(def, distance) {
 // ---------------------------------------------------------------------------
 
 export const PROJECTILES = {
+  /**
+   * Gojo's Red. `selfMultiplier: 0` is not a balance shortcut — Infinity is the
+   * in-fiction reason he can fire a repulsion blast at his own feet, and it
+   * makes Red his mobility tool as well as his gun.
+   */
+  red: {
+    speed: 52, gravity: 0, radius: 0.3, fuseMs: null,
+    trail: true, glow: 0x66d9ff, scale: 1.5,
+    explosion: {
+      damage: 78, minDamage: 22, radius: 6.4,
+      selfMultiplier: 0, knockback: 18, upBias: 0.5,
+    },
+  },
+
+  /**
+   * A Divine Dog. `homing` is the only genuinely new physics in this table: it
+   * steers toward whoever is nearest at `turn` radians per second, which is
+   * slow enough that strafing behind cover actually works.
+   */
+  divinedog: {
+    speed: 27, gravity: 0, radius: 0.22, fuseMs: 4200,
+    trail: true, glow: 0x8a76ff, scale: 1.1,
+    homing: { turn: 3.4, range: 55 },
+    explosion: {
+      damage: 56, minDamage: 18, radius: 3.4,
+      selfMultiplier: 0, knockback: 6, upBias: 0.35,
+    },
+  },
+
+  /** Nobara's hairpin. Fast, flat, and a tiny blast so near-misses still bite. */
+  nail: {
+    speed: 62, gravity: 2, radius: 0.12, fuseMs: null,
+    trail: false, glow: 0xffb703, scale: 0.8,
+    explosion: {
+      damage: 66, minDamage: 24, radius: 2.6,
+      selfMultiplier: 0.15, knockback: 5, upBias: 0.3,
+    },
+  },
+
   rocket: {
     speed: 40, gravity: 0, radius: 0.16, fuseMs: null,
     trail: true,
@@ -193,14 +270,34 @@ export const PROJECTILES = {
 /**
  * Largest damage any single HIT message can legitimately carry. The server uses
  * this to reject nonsense, so it must account for the worst honest case: every
- * shotgun pellet landing as a headshot, or a point-blank explosion.
+ * shotgun pellet landing as a headshot, or a point-blank explosion — and then
+ * the biggest damage multiplier a sorcerer can be running.
+ *
+ * That last factor makes the cap loose (Todo's Black Flash alone is 2.4x). It is
+ * still worth deriving rather than hardcoding: the old hardcoded 44 rejected
+ * every shotgun blast as cheating, and a cap that hasn't heard of ultimates
+ * would reject Maki's entirely. Tightening this means validating per shooter
+ * against the sorcerer they actually picked — see validateHit() in server.js,
+ * which now knows each client's character and is where that belongs.
  */
-export const MAX_HIT_DAMAGE = Math.ceil(Math.max(
+const BASE_MAX_HIT = Math.max(
   ...Object.values(WEAPONS)
     .filter((w) => w.kind === 'hitscan')
     .map((w) => w.damage * w.pellets * w.headshotMultiplier),
   ...Object.values(PROJECTILES).map((p) => p.explosion.damage),
-));
+  MAX_TECHNIQUE_DAMAGE,
+);
+
+export const MAX_HIT_DAMAGE = Math.ceil(BASE_MAX_HIT * MAX_DAMAGE_SCALE);
+
+/**
+ * The same cap, for a shooter whose character we know — which the server does.
+ * Much tighter than MAX_HIT_DAMAGE: only Todo can legitimately be running 2.4x,
+ * so only Todo gets to be trusted with it.
+ */
+export function maxHitDamageFor(sorcererId) {
+  return Math.ceil(BASE_MAX_HIT * honestDamageScale(_getSorcerer(sorcererId)));
+}
 
 /**
  * Fastest legitimate fire rate across all weapons, with slack for network
@@ -217,6 +314,14 @@ export const MAX_WEAPON_RANGE = Math.max(
 );
 
 export const RESPAWN_MS = 3000;
+
+/**
+ * Furthest a cursed technique can reach, with slack. Note how large this is:
+ * Nobara's Resonance is deliberately map-wide, so this check can only catch
+ * absurdity, not cheating. It is here so the number is derived from the table
+ * instead of guessed.
+ */
+export const MAX_CURSE_DISTANCE = MAX_CURSE_RANGE * 1.25;
 
 // ---------------------------------------------------------------------------
 // Match flow
@@ -263,6 +368,20 @@ export {
 } from './maps/index.js';
 
 // ---------------------------------------------------------------------------
+// Sorcerers
+//
+// Characters and their cursed techniques live in src/sorcerers.js, re-exported
+// here for the same reason maps are: one shared module, two runtimes. The
+// server needs the numbers to size its damage cap and range checks; the client
+// needs all of it.
+// ---------------------------------------------------------------------------
+
+export {
+  SORCERERS, SORCERER_ORDER, DEFAULT_SORCERER_ID, CURSED,
+  isSorcererId, getSorcerer, energyRules,
+} from './sorcerers.js';
+
+// ---------------------------------------------------------------------------
 // Network message types
 //
 // Wire format is JSON. Readable in devtools, plenty fast at 20Hz for a LAN
@@ -272,6 +391,7 @@ export {
 export const MSG = {
   // server -> client
   INIT: 'init',           // { id, tickHz, you, players }
+  AFFLICTED: 'afflicted', // { by, amount?, push?, blind?, slow?, ms?, tp? }
   JOIN: 'join',           // { player }
   LEAVE: 'leave',         // { id }
   SNAPSHOT: 'snapshot',   // { t, players: [[id,x,y,z,yaw,pitch,flags,weaponSlot], ...] }
@@ -280,16 +400,26 @@ export const MSG = {
   KILL: 'kill',           // { victim, killer, headshot }
   SPAWNED: 'spawned',     // { id, pos, yaw }
   SCORES: 'scores',       // { scores: [{id,name,color,kills,deaths}] }
-  PROJECTILE: 'proj',     // { pid, type, o:[x,y,z], v:[x,y,z], by }
-  EXPLOSION: 'boom',      // { pid, p:[x,y,z], type, by }
+  // `k` is the projectile KIND ('rocket', 'divinedog', ...). It is not called
+  // `type` because `type` is the message envelope: a payload field of the same
+  // name used to overwrite it, and these two messages were silently never
+  // delivered. See send() in net.js.
+  PROJECTILE: 'proj',     // { pid, k, o:[x,y,z], v:[x,y,z], by }
+  EXPLOSION: 'boom',      // { pid, k, p:[x,y,z], by }
 
   // Round / map flow. The server owns the active map and the clock.
   MAP: 'map',             // { match, players: [[id,x,y,z,yaw], ...] } load + respawn
   ROUND: 'round',         // { match, winner?:{name,kills} } phase change or resync
   VOTES: 'votes',         // { tally: {mapId:count}, needed }
 
+  // Cursed techniques. Both directions: the client says what it did, the
+  // server relays it to everyone else for visuals and sound.
+  TECHNIQUE: 'tech',      // { by, sorc, tech, o:[x,y,z], d:[x,y,z] }
+  DOMAIN: 'domain',       // { by, sorc, open:boolean, p:[x,y,z] }
+  SORCERER: 'sorc',       // { id, sorc } someone (re)picked a character
+
   // client -> server
-  HELLO: 'hello',         // { name, protocol }
+  HELLO: 'hello',         // { name, protocol, sorc }
   VOTE: 'vote',           // { map } vote for the next map
   PING: 'ping',           // {} keepalive; the server only needs the traffic
   STATE: 'state',         // { p:[x,y,z], y:yaw, pt:pitch, f:flags, w:slot }
@@ -297,6 +427,15 @@ export const MSG = {
   HIT: 'hit',             // { target, amount, headshot, push?:[x,y,z] }
   DIED: 'died',           // { by, headshot }
   RESPAWN: 'respawn',     // {}
+  /**
+   * A technique's effect on one victim, relayed to them as AFFLICTED.
+   *
+   * Separate from HIT because it carries status, not just damage: blindness, a
+   * slow, or a Boogie Woogie teleport. Damage still lands the same way — the
+   * victim owns its own health and decides when it dies.
+   */
+  CURSE: 'curse',         // { target, amount?, blind?, slow?, ms?, push?, swap? }
+  PICK: 'pick',           // { sorc } choose a sorcerer for your next life
 };
 
 /**
@@ -323,4 +462,8 @@ export const FLAG = {
   FIRING: 1 << 1,
   GROUNDED: 1 << 2,
   SCOPED: 1 << 3,
+  /** Their domain is open. Drives the aura on their avatar. */
+  DOMAIN: 1 << 4,
+  /** Buffed by an ultimate that isn't a domain (Black Flash, Split Soul). */
+  EMPOWERED: 1 << 5,
 };

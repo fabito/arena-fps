@@ -198,6 +198,135 @@
   .vote-row .ct { font-size: 11px; opacity: .6; font-variant-numeric: tabular-nums; }
   #vote-hint { font-size: 10px; letter-spacing: .12em; opacity: .35; margin-top: 7px; }
 
+  /* ---------------- bottom-centre: cursed energy ---------------- */
+  /* Sits between health and ammo, because it is a third vital. */
+  #cursed {
+    position: absolute; left: 50%; bottom: 22px; transform: translateX(-50%);
+    display: flex; align-items: flex-end; gap: 12px; z-index: 2;
+  }
+  /* Wide enough for the longest label the meter can carry:
+     "MAKI" + "CURSED ENERGY · INFINITY" on one line. */
+  #cursed-meter { width: 256px; }
+  #cursed-head {
+    display: flex; justify-content: space-between; align-items: baseline;
+    gap: 10px; font-size: 10px; letter-spacing: .16em; margin-bottom: 5px;
+    white-space: nowrap;
+  }
+  #cursed-name { font-weight: 700; letter-spacing: .2em; }
+  #cursed-label { opacity: .45; font-size: 9px; }
+  /* Gojo's banked negation. The meter label itself lights up rather than a
+     fourth widget appearing: it is a property of his energy. */
+  #cursed-label.negate { opacity: 1; color: #7fe7ff; }
+  #cursed-label.negate::after { content: ' \00b7 INFINITY'; }
+  #cursed-bar {
+    height: 7px; background: rgba(255,255,255,.12);
+    border-radius: 2px; overflow: hidden;
+  }
+  #cursed-fill {
+    height: 100%; width: 45%; background: var(--accent);
+    transition: width 120ms linear;
+  }
+
+  /* Ability chips. Three states worth distinguishing: ready, cooling down,
+     and can't-afford-it — they need different responses from the player. */
+  .ability {
+    position: relative; overflow: hidden;
+    /* Wide enough for the longest word in any technique or domain name
+       ("MALEVOLENT", "EXPANSION") to fit on one line. Narrower than this and
+       break-word chops names mid-syllable, which reads as corruption. */
+    width: 88px; height: 46px; border-radius: 5px;
+    background: rgba(8,12,17,.6);
+    border: 1px solid rgba(255,255,255,.1);
+    display: flex; flex-direction: column; justify-content: center;
+    padding: 0 7px; opacity: .5;
+  }
+  .ability.ready { opacity: 1; border-color: var(--chip); }
+  .ability.ready .nm { color: var(--chip); }
+  .ability.broke { opacity: .38; }
+  .ability.broke .cost { color: var(--danger); }
+  /* An ultimate that is currently RUNNING, not merely available. */
+  .ability.live {
+    opacity: 1; border-color: var(--chip);
+    box-shadow: 0 0 14px -2px var(--chip), inset 0 0 18px -8px var(--chip);
+    animation: livePulse 900ms ease-in-out infinite;
+  }
+  @keyframes livePulse { 50% { box-shadow: 0 0 22px 0 var(--chip); } }
+  .ability .cd {
+    position: absolute; inset: auto 0 0 0; height: 0;
+    background: rgba(255,255,255,.13);
+    transition: height 90ms linear;
+  }
+  .ability > span { position: relative; }
+  .ability .k {
+    position: absolute; top: 4px; right: 6px;
+    font-size: 9px; opacity: .5;
+  }
+  .ability .nm {
+    font-size: 9px; font-weight: 700; letter-spacing: 0;
+    line-height: 1.15; overflow-wrap: normal; word-break: normal;
+    padding-right: 10px; /* clear of the E / F key badge */
+  }
+  .ability .cost { font-size: 9px; opacity: .5; margin-top: 3px; }
+
+  /* ---------------- domain announcement ---------------- */
+  #domain-banner {
+    position: absolute; left: 50%; top: 26%; transform: translate(-50%, -50%);
+    text-align: center; opacity: 0; z-index: 4;
+    transition: opacity 220ms ease-out;
+  }
+  #domain-banner.show { opacity: 1; animation: domainIn 420ms ease-out; }
+  @keyframes domainIn {
+    from { transform: translate(-50%, -50%) scale(1.35); filter: blur(6px); }
+  }
+  #domain-label {
+    font-size: 12px; letter-spacing: .5em; opacity: .6; margin-bottom: 6px;
+  }
+  #domain-name {
+    font-size: 40px; font-weight: 800; letter-spacing: .1em;
+    text-shadow: 0 0 26px currentColor;
+  }
+  #domain-banner.mine #domain-label { opacity: .85; }
+
+  /* Blindness. White for Unlimited Void (information overload), black for
+     Chimera Shadow Garden (the room fills with shadow). */
+  #blind {
+    position: absolute; inset: 0; opacity: 0; z-index: 3;
+    background: radial-gradient(circle at 50% 50%,
+      rgba(255,255,255,.82) 0%, rgba(214,236,255,.97) 70%, #fff 100%);
+    transition: opacity 180ms linear;
+  }
+  #blind.shadow {
+    background: radial-gradient(circle at 50% 50%,
+      rgba(6,4,14,.72) 0%, rgba(4,2,10,.98) 60%, #01000a 100%);
+  }
+
+  /* ---------------- respawn character picker ---------------- */
+  #picker {
+    position: absolute; left: 50%; bottom: 92px; transform: translateX(-50%);
+    z-index: 4; display: none; width: min(420px, calc(100vw - 40px));
+    background: rgba(8,12,17,.72); backdrop-filter: blur(6px);
+    border: 1px solid rgba(255,255,255,.1); border-radius: 7px;
+    padding: 11px 13px;
+  }
+  #picker.show { display: block; }
+  #picker-title { font-size: 10px; letter-spacing: .2em; opacity: .5; margin-bottom: 9px; }
+  #picker-list { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; }
+  .pick {
+    display: grid; grid-template-columns: 14px 1fr auto; gap: 8px;
+    align-items: baseline; padding: 5px 7px; border-radius: 4px;
+    background: rgba(255,255,255,.04); border-left: 2px solid transparent;
+  }
+  /* Who you are now gets a pale marker; who you'll come back as gets their own
+     colour. Both are the left border rather than a pseudo-element: a ::after in
+     a 3-column grid becomes a fourth cell and wraps onto its own line. */
+  .pick.current { border-left-color: rgba(255,255,255,.3); }
+  .pick.on { background: rgba(255,255,255,.1); border-left-color: var(--card); }
+  .pick.on .nm { color: var(--card); }
+  .pick .k { opacity: .45; font-size: 10px; }
+  .pick .nm { font-size: 12px; font-weight: 700; }
+  .pick .bl { font-size: 9px; opacity: .4; }
+  #picker-hint { font-size: 10px; letter-spacing: .12em; opacity: .35; margin-top: 8px; }
+
   /* ---------------- top-left: connection / ping ---------------- */
   #netinfo {
     position: absolute; left: 20px; top: 18px;
@@ -290,7 +419,7 @@
       radial-gradient(1200px 700px at 50% -10%, #16283a 0%, #0b0f14 60%);
   }
   #menu.hidden { display: none; }
-  #menu-card { width: min(440px, calc(100vw - 40px)); text-align: center; }
+  #menu-card { width: min(720px, calc(100vw - 40px)); text-align: center; }
   #menu h1 {
     margin: 0 0 4px; font-size: 42px; letter-spacing: .16em; font-weight: 800;
   }
@@ -325,6 +454,51 @@
   }
   #menu-status { margin-top: 18px; font-size: 12px; min-height: 18px; opacity: .7; }
   #menu-status.error { color: var(--danger); opacity: 1; }
+
+  /* ---------------- character select, on the menu ---------------- */
+  #select-wrap { margin: 4px 0 16px; }
+  #select-head {
+    font-size: 10px; letter-spacing: .26em; opacity: .4;
+    text-align: left; margin-bottom: 8px;
+  }
+  #select {
+    display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px;
+  }
+  @media (max-width: 620px) { #select { grid-template-columns: repeat(3, 1fr); } }
+  #select .card {
+    /* Overrides the full-width DEPLOY button styling above. */
+    width: auto; padding: 9px 4px 8px; cursor: pointer;
+    background: rgba(255,255,255,.05); color: var(--ink);
+    border: 1px solid rgba(255,255,255,.1); border-radius: 6px;
+    display: flex; flex-direction: column; gap: 2px; align-items: center;
+    letter-spacing: .08em; font-weight: 400;
+  }
+  #select .card:hover { background: rgba(255,255,255,.09); filter: none; }
+  #select .card.on {
+    border-color: var(--card); background: rgba(255,255,255,.1);
+    box-shadow: inset 0 -2px 0 var(--card);
+  }
+  #select .card .k { font-size: 9px; opacity: .4; }
+  #select .card .nm { font-size: 12px; font-weight: 700; }
+  #select .card.on .nm { color: var(--card); }
+  #select .card .ti { font-size: 8px; opacity: .4; letter-spacing: .04em; }
+
+  #select-detail {
+    margin-top: 10px; text-align: left; font-size: 11px; line-height: 1.55;
+    background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.08);
+    border-radius: 6px; padding: 10px 12px;
+  }
+  .sd-head { font-size: 13px; font-weight: 700; letter-spacing: .12em; margin-bottom: 7px; }
+  .sd-head span { font-size: 9px; opacity: .45; letter-spacing: .2em; margin-left: 6px; }
+  .sd-row { display: grid; grid-template-columns: 54px 1fr; gap: 10px; opacity: .75; }
+  .sd-row + .sd-row { margin-top: 3px; }
+  .sd-tag {
+    font-size: 9px; letter-spacing: .16em; opacity: .5; text-align: right;
+    padding-top: 2px;
+  }
+  .sd-tag.ult { color: var(--danger); opacity: .8; }
+  .sd-row b { font-weight: 700; }
+  .sd-row i { font-style: normal; font-size: 9px; opacity: .4; letter-spacing: .14em; margin-left: 6px; }
 
   /* Shown when the browser drops pointer lock (Esc, alt-tab). */
   #paused {
@@ -395,6 +569,28 @@
 
   <div id="slots"></div>
 
+  <div id="cursed">
+    <div id="cursed-meter">
+      <div id="cursed-head">
+        <span id="cursed-name">GOJO</span>
+        <span id="cursed-label">CURSED ENERGY</span>
+      </div>
+      <div id="cursed-bar"><div id="cursed-fill"></div></div>
+    </div>
+    <div class="ability" id="ability-e">
+      <span class="cd"></span>
+      <span class="k">E</span>
+      <span class="nm">RED</span>
+      <span class="cost">38</span>
+    </div>
+    <div class="ability" id="ability-f">
+      <span class="cd"></span>
+      <span class="k">F</span>
+      <span class="nm">UNLIMITED VOID</span>
+      <span class="cost">100</span>
+    </div>
+  </div>
+
   <div id="ammo">
     <div id="ammo-count">30<span style="opacity:.4;font-size:22px">/150</span></div>
     <div id="ammo-name">RIFLE</div>
@@ -412,7 +608,13 @@
     <div class="center"></div>
   </div>
 
+  <div id="blind"></div>
   <div id="damage-flash"></div>
+
+  <div id="domain-banner">
+    <div id="domain-label">DOMAIN EXPANSION</div>
+    <div id="domain-name">UNLIMITED VOID</div>
+  </div>
 
   <div id="death">
     <div>
@@ -420,6 +622,12 @@
       <p id="death-by">—</p>
       <div id="respawn-timer">respawning…</div>
     </div>
+  </div>
+
+  <div id="picker">
+    <div id="picker-title">SORCERER — TAKES EFFECT ON RESPAWN</div>
+    <div id="picker-list"></div>
+    <div id="picker-hint">press 1-6 to change who you come back as</div>
   </div>
 </div>
 
@@ -435,10 +643,17 @@
 <div id="menu">
   <div id="menu-card">
     <h1>ARENA</h1>
-    <div class="sub">FREE FOR ALL</div>
+    <div class="sub">JUJUTSU KAISEN · FREE FOR ALL</div>
 
     <input id="name-input" type="text" placeholder="callsign" maxlength="16"
            autocomplete="off" spellcheck="false" />
+
+    <div id="select-wrap">
+      <div id="select-head">SORCERER</div>
+      <div id="select"></div>
+      <div id="select-detail"></div>
+    </div>
+
     <button id="play-btn" disabled>CONNECTING…</button>
 
     <div id="menu-status"></div>
@@ -450,7 +665,10 @@
       <div><kbd>Space</kbd></div><div>jump</div>
       <div><kbd>Shift</kbd></div><div>sprint</div>
       <div><kbd>Right click</kbd></div><div>scope (sniper only)</div>
-      <div><kbd>1</kbd>…<kbd>6</kbd></div><div>select weapon</div>
+      <div><kbd>E</kbd></div><div>cursed technique</div>
+      <div><kbd>F</kbd></div><div>domain expansion</div>
+      <div><kbd>1</kbd><kbd>2</kbd></div><div>select weapon (your kit)</div>
+      <div><kbd>1</kbd>…<kbd>6</kbd></div><div>pick sorcerer, while dead</div>
       <div><kbd>Wheel</kbd></div><div>cycle weapons</div>
       <div><kbd>Q</kbd></div><div>last weapon</div>
       <div><kbd>R</kbd></div><div>reload</div>

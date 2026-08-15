@@ -17,14 +17,16 @@
 import * as THREE from 'three';
 
 import {
-  MSG, FLAG, WEAPONS, WEAPON_ORDER, RESPAWN_MS, MATCH,
+  MSG, FLAG, WEAPONS, RESPAWN_MS, MATCH,
   getMap, DEFAULT_MAP_ID,
+  SORCERER_ORDER, DEFAULT_SORCERER_ID, getSorcerer, isSorcererId, energyRules,
 } from './shared.js';
 import { createWorld } from './world.js';
 import { Input } from './input.js';
 import { Player } from './player.js';
 import { Loadout } from './weapon.js';
 import { ProjectileSystem } from './projectiles.js';
+import { CursedEnergy } from './cursed.js';
 import { RemotePlayer } from './remote.js';
 import { Net } from './net.js';
 import { Hud } from './hud.js';
@@ -92,11 +94,18 @@ viewScene.add(viewRim);
 
 const input = new Input(canvas);
 const player = new Player(camera, input, colliders);
-const weapon = new Loadout(camera, scene, hitMeshes);
-const projectiles = new ProjectileSystem(scene, colliders, hitMeshes);
 const hud = new Hud();
 const net = new Net();
 const audio = new Audio();
+
+// The sorcerer we booted with, remembered across sessions. The loadout comes
+// from the character, so it has to be resolved before the Loadout is built.
+const savedSorcerer = localStorage.getItem('arena.sorcerer');
+const startSorcerer = getSorcerer(isSorcererId(savedSorcerer) ? savedSorcerer : DEFAULT_SORCERER_ID);
+
+const weapon = new Loadout(camera, scene, hitMeshes, startSorcerer.loadout);
+const projectiles = new ProjectileSystem(scene, colliders, hitMeshes);
+const cursed = new CursedEnergy({ scene, hitMeshes, audio });
 
 viewScene.add(weapon.viewGroup);
 
@@ -109,6 +118,9 @@ const state = {
   started: false,
   myId: null,
   myName: '',
+  /** Who we are now, and who we come back as. They differ only while dead. */
+  sorcererId: startSorcerer.id,
+  pendingSorcererId: startSorcerer.id,
   lastFiredAt: 0,
   deathAt: 0,
   killerId: null,
@@ -140,6 +152,50 @@ const state = {
     voteOpen: false,
   },
 };
+
+// ---------------------------------------------------------------------------
+// Sorcerers
+//
+// Choosing a character rewires three things: the cursed technique engine, the
+// loadout (slots are per-character now), and the health pool. It happens on the
+// menu and between lives — never mid-fight, so nothing here has to survive being
+// called while a domain is open.
+// ---------------------------------------------------------------------------
+
+/**
+ * @param {string} id
+ * @param {boolean} [announce] tell the server, so others can redraw our avatar
+ */
+function applySorcerer(id, announce = false) {
+  const sorc = cursed.setSorcerer(id);
+  state.sorcererId = sorc.id;
+  state.pendingSorcererId = sorc.id;
+  localStorage.setItem('arena.sorcerer', sorc.id);
+
+  weapon.setSlots(sorc.loadout);
+  player.setMaxHealth(sorc.stats.maxHealth);
+
+  hud.setLoadout(weapon.slots);
+  hud.setSelect(sorc.id);
+  hud.setHealth(player.health, player.maxHealth);
+
+  if (announce) net.pick(sorc.id);
+  return sorc;
+}
+
+/**
+ * Queue a character for our next life.
+ *
+ * Only legal while dead: swapping mid-fight would let you dodge a cooldown by
+ * changing character, and would mean the avatar everyone else is shooting at
+ * changed weapons underneath them.
+ */
+function queueSorcerer(id) {
+  if (!isSorcererId(id) || !player.dead) return false;
+  state.pendingSorcererId = id;
+  audio.uiClick();
+  return true;
+}
 
 /** Set the persistent net readout, remembering it so we can flash over it. */
 function setNetBase(text, bad = false) {
@@ -173,6 +229,18 @@ function setMenuStatus(text, isError = false) {
   menuStatus.classList.toggle('error', isError);
 }
 
+// --- character select on the menu -----------------------------------------
+// One delegated listener rather than six, so the HUD can rebuild the grid
+// without anybody having to re-bind anything.
+document.getElementById('select').addEventListener('click', (e) => {
+  const card = e.target.closest('.card');
+  if (!card) return;
+  applySorcerer(card.dataset.id);
+  audio.uiClick();
+});
+
+applySorcerer(startSorcerer.id);
+
 (async function bootstrap() {
   try {
     await net.connect();
@@ -200,7 +268,7 @@ function startGame() {
 
   playBtn.disabled = true;
   setMenuStatus('joining…');
-  net.hello(name || 'Anon');
+  net.hello(name || 'Anon', state.sorcererId);
 }
 
 playBtn.addEventListener('click', startGame);
@@ -278,9 +346,11 @@ function loadMap(mapId) {
   renderer.toneMappingExposure = map.theme.exposure;
 
   // Decals and tracers are positioned against geometry that no longer exists,
-  // and a rocket in flight belongs to a level nobody is on any more.
+  // and a rocket in flight belongs to a level nobody is on any more. So does a
+  // domain: it is a 20m dome sitting at coordinates from the previous level.
   weapon.clearWorldEffects();
   projectiles.clearAll();
+  cursed.clearWorldEffects();
 
   hud.setMap(map);
   return map;
@@ -347,7 +417,9 @@ input.onGlobalPress('KeyV', toggleVotePanel);
 net.on(MSG.INIT, (msg) => {
   state.myId = msg.id;
   state.myName = msg.you.name;
-  roster.set(msg.you.id, { id: msg.you.id, name: msg.you.name, color: msg.you.color });
+  roster.set(msg.you.id, {
+    id: msg.you.id, name: msg.you.name, color: msg.you.color, sorc: msg.you.sorc,
+  });
 
   // Do this BEFORE placing the player: the spawn we were given is a position on
   // the server's map, which may not be the one we booted with.
@@ -365,16 +437,25 @@ net.on(MSG.INIT, (msg) => {
   state.lastFootstepAt = player.groundDistance;
   menu.classList.add('hidden');
   input.requestLock();
-  hud.setHealth(player.health);
+  hud.setHealth(player.health, player.maxHealth);
   setNetBase(`#${msg.id} · ${msg.tickHz}Hz`);
 });
 
 net.on(MSG.JOIN, (msg) => {
   roster.set(msg.player.id, {
     id: msg.player.id, name: msg.player.name, color: msg.player.color,
+    sorc: msg.player.sorc,
   });
   addRemote(msg.player);
   audio.notify(true);
+});
+
+// Somebody respawned as a different character. Their avatar's nameplate and
+// aura colour change; their loadout is already carried by the snapshot.
+net.on(MSG.SORCERER, (msg) => {
+  const entry = roster.get(msg.id);
+  if (entry) entry.sorc = msg.sorc;
+  remotes.get(msg.id)?.setSorcerer(msg.sorc);
 });
 
 net.on(MSG.LEAVE, (msg) => {
@@ -408,7 +489,7 @@ net.on(MSG.TRACER, (msg) => {
 net.on(MSG.PROJECTILE, (msg) => {
   if (msg.by === state.myId) return;
   projectiles.spawn({
-    pid: msg.pid, type: msg.type,
+    pid: msg.pid, type: msg.k,
     origin: msg.o, velocity: msg.v,
     owner: msg.by, mine: false,
   });
@@ -417,7 +498,7 @@ net.on(MSG.PROJECTILE, (msg) => {
 net.on(MSG.EXPLOSION, (msg) => {
   if (msg.by === state.myId) return;
   // Discard our predicted copy and show the blast where the owner says it was.
-  projectiles.detonateRemote(msg.pid, msg.p, msg.type);
+  projectiles.detonateRemote(msg.pid, msg.p, msg.k);
   const d = Math.hypot(
     msg.p[0] - camera.position.x,
     msg.p[1] - camera.position.y,
@@ -426,23 +507,69 @@ net.on(MSG.EXPLOSION, (msg) => {
   audio.explosion(msg.p, d);
 });
 
-net.on(MSG.DAMAGED, (msg) => {
+/**
+ * Take damage from anything: a bullet, a blast, a domain tick.
+ *
+ * Every route into our health pool goes through here, which is why Gojo's
+ * Infinity only needed writing once.
+ *
+ * @param {number} amount
+ * @param {number|null} by attacker id
+ * @param {boolean} headshot
+ * @param {number[]} [push] knockback the attacker computed for us
+ */
+function takeDamage(amount, by, headshot, push) {
   if (player.dead) return;
 
-  const fatal = player.applyDamage(msg.amount);
-  hud.setHealth(player.health);
+  // Infinity: the hit simply does not arrive. It still counts as being attacked,
+  // so the negation's recharge timer restarts either way.
+  const negated = cursed.absorbHit();
+  cursed.onDamageTaken(negated ? 0 : amount);
+  if (negated) {
+    player.applyPush(push); // you still get shoved; you just don't get hurt
+    return;
+  }
+
+  player.applyDamage(amount);
+  hud.setHealth(player.health, player.maxHealth);
   hud.showDamage();
   audio.damaged();
   // Explosion knockback: the shooter computed it, we apply it to ourselves.
-  player.applyPush(msg.push);
+  player.applyPush(push);
 
-  if (fatal) {
+  if (player.dead) {
     audio.death();
     state.deathAt = performance.now();
-    state.killerId = msg.by;
-    net.reportDeath(msg.by, msg.headshot);
-    hud.showDeath(roster.get(msg.by)?.name ?? null, msg.headshot);
+    state.killerId = by;
+    net.reportDeath(by, headshot);
+    hud.showDeath(roster.get(by)?.name ?? null, headshot);
     input.releaseLock();
+  }
+}
+
+net.on(MSG.DAMAGED, (msg) => {
+  takeDamage(msg.amount, msg.by, msg.headshot, msg.push);
+});
+
+// --- on the receiving end of a technique ------------------------------------
+// Damage takes the same path as a bullet, so death, the kill feed and the
+// scoreboard all keep working exactly one way. The status effects are the only
+// new thing, and the victim applies them to itself.
+net.on(MSG.AFFLICTED, (msg) => {
+  cursed.applyAfflicted(msg, player);
+  if (msg.amount) takeDamage(msg.amount, msg.by, false, msg.push);
+});
+
+net.on(MSG.TECHNIQUE, (msg) => {
+  if (msg.by === state.myId) return;
+  cursed.remoteTechnique(msg, camera.position);
+});
+
+net.on(MSG.DOMAIN, (msg) => {
+  if (msg.by === state.myId) return;
+  const opened = cursed.remoteDomain(msg, camera.position);
+  if (opened) {
+    hud.announceDomain(opened.sorc, opened.def.label, opened.def.name, false);
   }
 });
 
@@ -465,10 +592,16 @@ net.on(MSG.KILL, (msg) => {
 
 net.on(MSG.SPAWNED, (msg) => {
   if (msg.id === state.myId) {
+    // The character we queued while dead takes effect here, and this is the only
+    // place it can: it changes our health pool and our weapons.
+    if (state.pendingSorcererId !== state.sorcererId) {
+      applySorcerer(state.pendingSorcererId, true);
+    }
     player.respawn(msg.pos, msg.yaw);
     weapon.resetForSpawn();
+    cursed.resetForSpawn();
     projectiles.clearMine(state.myId);
-    hud.setHealth(player.health);
+    hud.setHealth(player.health, player.maxHealth);
     hud.hideDeath();
     state.killerId = null;
     state.lastFootstepAt = player.groundDistance;
@@ -493,10 +626,14 @@ net.on(MSG.MAP, (msg) => {
 
   for (const [id, x, y, z, yaw] of msg.players ?? []) {
     if (id === state.myId) {
+      if (state.pendingSorcererId !== state.sorcererId) {
+        applySorcerer(state.pendingSorcererId, true);
+      }
       player.respawn([x, y, z], yaw);
       weapon.resetForSpawn();
+      cursed.resetForSpawn();
       projectiles.clearMine(state.myId);
-      hud.setHealth(player.health);
+      hud.setHealth(player.health, player.maxHealth);
       hud.hideDeath();
       state.killerId = null;
       state.lastFootstepAt = player.groundDistance;
@@ -530,7 +667,9 @@ net.on(MSG.VOTES, (msg) => {
 net.on(MSG.SCORES, (msg) => {
   state.scores = msg.scores;
   for (const s of msg.scores) {
-    if (!roster.has(s.id)) roster.set(s.id, { id: s.id, name: s.name, color: s.color });
+    if (!roster.has(s.id)) {
+      roster.set(s.id, { id: s.id, name: s.name, color: s.color, sorc: s.sorc });
+    }
   }
   hud.setScores(msg.scores, state.myId);
 });
@@ -572,27 +711,104 @@ input.onPress('KeyM', () => {
   flashNetInfo(muted ? 'sound off' : 'sound on');
 });
 
-// --- weapon selection, and the vote panel's double duty --------------------
+// --- the number row now has THREE jobs -------------------------------------
 //
-// The number row does two jobs, so it is registered ONCE as a global key and
-// dispatched here. Two reasons it can't be two separate handlers:
+// Registered ONCE as a global key and dispatched here, in priority order:
 //
-//   * global keys are handled before the pointer-lock check and return early,
-//     so registering Digit1 globally for votes would kill weapon slot 1
-//     entirely
-//   * the vote panel has to work while the cursor is free, which is exactly
-//     when ordinary (lock-gated) key handlers don't run
+//   1. the map ballot, if it's open
+//   2. the sorcerer picker, if we're dead — you can only change character
+//      between lives, so being dead is exactly when these keys are free
+//   3. weapon slots, which are now positions in the character's own loadout
 //
-// Digits above the number of candidates fall through to weapon switching, so
-// with a 3-map ballot open, 4/5/6 still change weapon.
-for (const id of WEAPON_ORDER) {
-  const slot = WEAPONS[id].slot;
+// It can't be three separate handlers. Global keys are handled before the
+// pointer-lock check and return early, so registering Digit1 globally for votes
+// would kill weapon slot 1 entirely; and both the ballot and the picker have to
+// work while the cursor is free, which is exactly when ordinary lock-gated key
+// handlers don't run.
+//
+// Digits past the end of one list fall through to the next, so with a 3-map
+// ballot open, 4/5/6 still pick a sorcerer while you're dead.
+for (let slot = 1; slot <= SORCERER_ORDER.length; slot++) {
   input.onGlobalPress(`Digit${slot}`, () => {
     if (!state.started) return;
     if (state.match.voteOpen && castVote(slot - 1)) return;
-    if (!input.locked || player.dead) return;
-    if (weapon.switchTo(id)) audio.weaponSwitch();
+    if (player.dead) { queueSorcerer(SORCERER_ORDER[slot - 1]); return; }
+    if (!input.locked) return;
+    if (weapon.selectSlot(slot)) audio.weaponSwitch();
   });
+}
+
+// --- cursed techniques ----------------------------------------------------
+// Not global keys: unlike the ballot, these are things you DO, so they should
+// only fire while we actually hold the cursor.
+input.onPress('KeyE', () => {
+  if (player.dead) return;
+  cursed.useTechnique(cursedContext(), onCursedAction);
+});
+
+input.onPress('KeyF', () => {
+  if (player.dead) return;
+  if (cursed.useDomain(cursedContext(), onCursedAction)) {
+    hud.announceDomain(cursed.sorcerer, cursed.domainDef.label, cursed.domainDef.name, true);
+  }
+});
+
+/** Everything cursed.js needs to resolve a technique this instant. */
+function cursedContext(now = performance.now()) {
+  return { player, remotes: [...remotes.values()], camera, myId: state.myId, now };
+}
+
+/**
+ * The one place cursed energy meets the network.
+ *
+ * cursed.js deliberately knows nothing about net.js — it emits descriptions of
+ * what happened and this function decides what goes on the wire, exactly as the
+ * weapon and projectile code already does.
+ *
+ * @param {object} a an action from cursed.js
+ */
+function onCursedAction(a) {
+  switch (a.type) {
+    // An instant technique's visuals, for everyone else's screen.
+    case 'technique':
+      net.technique(a.sorc, a.tech, a.origin, a.dir);
+      break;
+
+    // Damage and status. Same shape as a bullet hit: we claim it, the victim
+    // decides what it does to them.
+    case 'curse':
+      for (const v of a.victims) {
+        net.curse(v);
+        if (a.marks && v.amount) cursed.onDamageDealt(v.amount, v.id);
+      }
+      if (a.victims.some((v) => v.amount)) {
+        hud.showHitmarker(false);
+        audio.hitConfirm(false);
+      }
+      break;
+
+    // Summons and blasts reuse the projectile system wholesale, which is why
+    // Red and the Divine Dogs already replicate, explode and knock people back
+    // without a line of new netcode.
+    case 'projectiles':
+      for (const s of a.spawns) {
+        const pid = ProjectileSystem.makeId(state.myId);
+        projectiles.spawn({
+          pid, type: s.type, origin: s.origin, velocity: s.velocity,
+          owner: state.myId, mine: true,
+        });
+        net.send(MSG.PROJECTILE, {
+          pid, k: s.type,
+          o: s.origin.toArray().map(r2),
+          v: s.velocity.toArray().map(r2),
+        });
+      }
+      break;
+
+    case 'domain':
+      net.domain(a.sorc, a.open, a.at);
+      break;
+  }
 }
 
 input.onPress('KeyQ', () => {
@@ -624,6 +840,20 @@ function frame() {
     const remaining = (RESPAWN_MS - (now - state.deathAt)) / 1000;
     hud.setRespawnCountdown(Math.max(0, remaining));
   }
+  // The character picker is only up while dead, which is also the only time the
+  // number keys are free to drive it.
+  hud.setPicker(player.dead, state.sorcererId, state.pendingSorcererId);
+
+  // --- sorcerer multipliers ------------------------------------------------
+  // Written every frame rather than on change, because a domain buff and a
+  // domain slow can both start and stop without anything else being touched.
+  // player.js and weapon.js never learn that cursed energy exists; they just
+  // read their multipliers.
+  player.speedScale = cursed.speedScale;
+  player.jumpScale = cursed.jumpScale;
+  player.damageTakenScale = cursed.damageTakenScale;
+  weapon.damageScale = cursed.damageScale;
+  weapon.headshotScale = cursed.headshotScale;
 
   // --- weapon switching by wheel ------------------------------------------
   if (input.locked && !player.dead) {
@@ -664,6 +894,9 @@ function frame() {
           // Client-authoritative: we tell the server we hit them and it relays
           // the damage. See validateHit() in server.js.
           net.reportHit(hit.id, hit.damage, hit.headshot);
+          // Fills Maki's momentum, and marks the victim for Nobara's Resonance.
+          // Every damage number we deal goes through here.
+          cursed.onDamageDealt(hit.damage, hit.id);
         }
         if (shot.hits.length > 0) {
           const head = shot.hits.some((h) => h.headshot);
@@ -688,7 +921,7 @@ function frame() {
           owner: state.myId, mine: true,
         });
         net.send(MSG.PROJECTILE, {
-          pid, type: shot.type,
+          pid, k: shot.type,
           o: shot.origin.toArray().map(r2),
           v: shot.velocity.toArray().map(r2),
         });
@@ -716,6 +949,9 @@ function frame() {
   // --- simulate ------------------------------------------------------------
   player.update(dt);
   weapon.update(dt, player, now);
+  // Domain ticks, meter regen, buff expiry, dome animation. Emits through the
+  // same dispatcher the E and F keys use.
+  cursed.update(dt, cursedContext(now), onCursedAction);
 
   // --- movement audio ------------------------------------------------------
   // Footsteps are paced by DISTANCE TRAVELLED, not by a timer. Tie them to a
@@ -743,11 +979,12 @@ function frame() {
     // Only fires for projectiles WE own. Report the blast so others can render
     // it, then push the damage through the normal hit path.
     net.send(MSG.EXPLOSION, {
-      pid: boom.pid, type: boom.type, p: boom.at.toArray().map(r2),
+      pid: boom.pid, k: boom.type, p: boom.at.toArray().map(r2),
     });
 
     for (const v of boom.victims) {
       net.reportHit(v.id, v.damage, false, v.push);
+      cursed.onDamageDealt(v.damage, v.id);
     }
     if (boom.victims.length > 0) {
       hud.showHitmarker(false);
@@ -756,12 +993,16 @@ function frame() {
 
     // Self-damage and self-knockback, applied directly: we are authoritative
     // over our own health.
+    // The knockback always applies — that's rocket jumping, and Gojo's Red.
+    // The damage may legitimately be zero.
     if (boom.self) {
       player.applyPush(boom.self.push);
-      const fatal = player.applyDamage(boom.self.damage);
-      hud.setHealth(player.health);
+    }
+    if (boom.self && boom.self.damage > 0) {
+      player.applyDamage(boom.self.damage);
+      hud.setHealth(player.health, player.maxHealth);
       hud.showDamage();
-      if (fatal) {
+      if (player.dead) {
         state.deathAt = performance.now();
         state.killerId = state.myId;
         net.reportDeath(state.myId, false);
@@ -787,11 +1028,27 @@ function frame() {
   // Keep FIRING set for ~80ms so a 20Hz snapshot can't miss the muzzle flash.
   if (now - state.lastFiredAt < 80) flags |= FLAG.FIRING;
   if (weapon.scoped) flags |= FLAG.SCOPED;
-  net.sendState(player, flags, now, weapon.def.slot);
+  if (cursed.domain) flags |= FLAG.DOMAIN;
+  if (cursed.empowered) flags |= FLAG.EMPOWERED;
+  net.sendState(player, flags, now, weapon.currentId);
 
   hud.setAmmo(weapon.currentId, weapon.mag, weapon.reserve, weapon.reloading);
   hud.setSlots(weapon.currentId, weapon.ammo);
   hud.setScoped(weapon.scoped);
+
+  // --- cursed energy readout ----------------------------------------------
+  hud.setCursed({
+    sorcerer: cursed.sorcerer,
+    energy: cursed.energy,
+    label: energyRules(cursed.sorcerer).label,
+    techniqueReady: cursed.techniqueReady(now),
+    domainReady: cursed.domainReady(now),
+    techniqueCooldown: cursed.techniqueCooldown(now),
+    domainCooldown: cursed.domainCooldown(now),
+    empowered: cursed.empowered,
+    negateReady: cursed.negateReady,
+  });
+  hud.setBlind(cursed.blind, cursed.blindTone);
 
   // --- round clock and ballot ----------------------------------------------
   // Counted down locally from the deadline the server handed us; both calls
@@ -849,8 +1106,13 @@ const r2 = (n) => Math.round(n * 100) / 100;
 
 Object.assign(globalThis, {
   THREE, renderer, scene, world, player, weapon, net, remotes, roster, state,
-  audio, hud, projectiles,
+  audio, hud, projectiles, cursed, applySorcerer, input,
   // Preview any map locally without the server: loadMap('spire'). Everyone else
   // still sees you on the real one, so it's a look, not a cheat.
   loadMap,
+  // Fire a technique or open a domain without pointer lock, which is how the
+  // cursed energy work was verified: pointer lock can't be acquired in a headless
+  // browser, so the E and F key handlers never run there.
+  //   cursed.useTechnique(cursedContext(), onCursedAction)
+  cursedContext, onCursedAction,
 });

@@ -64,7 +64,12 @@ export class Player {
     this.pitch = 0;
 
     this.onGround = false;
-    this.health = PLAYER.maxHealth;
+    /**
+     * Max health is per-sorcerer (Todo has 115), so it's an instance field, not
+     * the constant. `setMaxHealth` is called when a character is chosen.
+     */
+    this.maxHealth = PLAYER.maxHealth;
+    this.health = this.maxHealth;
     this.dead = false;
 
     /** Extra pitch/yaw from weapon recoil, decayed back toward zero. */
@@ -82,6 +87,18 @@ export class Player {
      */
     this.lookScale = 1;
     this.moveScale = 1;
+
+    /**
+     * Sorcerer multipliers, written by main.js every frame from cursed.js.
+     *
+     * Deliberately separate from `moveScale`: that one is the scope, and two
+     * unrelated systems sharing one field is how you get a bug where unscoping
+     * cancels a slow. They multiply.
+     */
+    this.speedScale = 1;
+    this.jumpScale = 1;
+    /** Passive incoming-damage multiplier (Gojo's Infinity, Maki's toughness). */
+    this.damageTakenScale = 1;
 
     this._coyoteTimer = 0; // grace period for jumping just after leaving ground
     this._jumpBuffer = 0;  // grace period for pressing jump just before landing
@@ -171,7 +188,8 @@ export class Player {
     const axis = this.input.moveAxis();
     const speed = PLAYER.walkSpeed
       * (this.input.sprinting ? PLAYER.sprintMultiplier : 1)
-      * this.moveScale;
+      * this.moveScale
+      * this.speedScale;
 
     // Build the horizontal basis from yaw only. Yaw 0 faces -Z in three.js.
     const sin = Math.sin(this.yaw);
@@ -194,7 +212,11 @@ export class Player {
     this._jumpBuffer = this.input.jumping ? 0.12 : Math.max(0, this._jumpBuffer - dt);
 
     if (this._jumpBuffer > 0 && this._coyoteTimer > 0) {
-      this.velocity.y = PLAYER.jumpVelocity;
+      // Jump apex is v^2/(2g), and that number decides which geometry is
+      // mountable on EVERY map (see the height table in the README). This is why
+      // no sorcerer's passive touches `jumpScale`: only Maki's 8-second ultimate
+      // does, and it is meant to open routes that are normally closed.
+      this.velocity.y = PLAYER.jumpVelocity * this.jumpScale;
       this.onGround = false;
       this._coyoteTimer = 0;
       this._jumpBuffer = 0;
@@ -373,19 +395,39 @@ export class Player {
   // -------------------------------------------------------------------------
   // Damage
   // -------------------------------------------------------------------------
-  /** @returns {boolean} true if this damage was fatal. */
+  /**
+   * Set the ceiling, keeping the current health proportional.
+   *
+   * Only called between lives, so in practice the player is at full health and
+   * this is just an assignment; the ratio is kept anyway so that calling it at
+   * any other time can't hand out free health.
+   */
+  setMaxHealth(max) {
+    const ratio = this.maxHealth > 0 ? this.health / this.maxHealth : 1;
+    this.maxHealth = max;
+    this.health = Math.min(max, Math.round(max * ratio));
+  }
+
+  /**
+   * @param {number} amount raw damage, before passive reduction
+   * @returns {number} the damage actually taken (0 if already dead)
+   */
   applyDamage(amount) {
-    if (this.dead) return false;
-    this.health = Math.max(0, this.health - amount);
-    if (this.health === 0) {
-      this.dead = true;
-      return true;
-    }
-    return false;
+    // Zero and nonsense are no-ops, and must not reach the Math.max(1, ...)
+    // below: a blast with `selfMultiplier: 0` would otherwise still take a point
+    // of health off you.
+    if (this.dead || !(amount > 0)) return 0;
+    // Passive reduction lives here so it applies to bullets, blasts, domain
+    // ticks and self-inflicted rockets alike — there is exactly one door into
+    // the health pool and this is it.
+    const taken = Math.max(1, Math.round(amount * this.damageTakenScale));
+    this.health = Math.max(0, this.health - taken);
+    if (this.health === 0) this.dead = true;
+    return taken;
   }
 
   respawn(pos, yaw) {
-    this.health = PLAYER.maxHealth;
+    this.health = this.maxHealth;
     this.dead = false;
     this.teleport(pos, yaw);
   }

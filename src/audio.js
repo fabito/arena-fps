@@ -309,6 +309,98 @@ export class Audio {
     this._noise({ at: at + 0.05, dur: 0.7, type: 'lowpass', freq: 1500, gain: 0.5 * level, out });
   }
 
+  // -------------------------------------------------------------------------
+  // Cursed techniques
+  //
+  // These have to sound like nothing else in the game, because the game's other
+  // sounds are all mechanical: impacts, springs, powder. So none of them start
+  // with a transient. They all open on a filter sweep or a detuned pair of
+  // oscillators, which is what makes a noise read as "energy" rather than as an
+  // object being struck.
+  // -------------------------------------------------------------------------
+
+  /** Casting a technique: a rising, slightly detuned swell. */
+  curseCast(position = null, distance = 0) {
+    if (!this.ctx) return;
+    const out = this._dest(position);
+    const at = this.ctx.currentTime + (position ? distance / SPEED_OF_SOUND : 0);
+    const level = position ? 1.5 : 1;
+
+    // Two oscillators a few Hz apart beat against each other. One alone sounds
+    // like a test tone; the pair sounds alive.
+    this._tone({ at, dur: 0.3, type: 'triangle', from: 180, to: 760, gain: 0.16 * level, out });
+    this._tone({ at, dur: 0.3, type: 'sawtooth', from: 174, to: 742, gain: 0.07 * level, out });
+    this._noise({ at, dur: 0.22, type: 'bandpass', freq: 1600, q: 0.8, gain: 0.7 * level, out });
+  }
+
+  /** A slash: a fast bright sweep DOWN, which is what a blade does. */
+  slash(position = null, distance = 0) {
+    if (!this.ctx) return;
+    const out = this._dest(position);
+    const at = this.ctx.currentTime + (position ? distance / SPEED_OF_SOUND : 0);
+    const level = position ? 1.5 : 1;
+
+    this._noise({ at, dur: 0.13, type: 'bandpass', freq: 3200, q: 1.1, gain: 1.5 * level, out });
+    this._tone({ at, dur: 0.16, type: 'sawtooth', from: 1400, to: 220, gain: 0.1 * level, out });
+    this._tone({ at: at + 0.02, dur: 0.2, type: 'sine', from: 220, to: 70, gain: 0.3 * level, out });
+  }
+
+  /**
+   * A domain opening. The biggest sound in the game, and the only one built as a
+   * chord: three tones a fifth apart, swept up under a long noise wash. A domain
+   * has to be audible from across the map, so it is loud and it is LONG — the
+   * compressor on the master bus is what keeps it from burying everything else.
+   */
+  domainOpen(position = null, distance = 0) {
+    if (!this.ctx) return;
+    const out = this._dest(position);
+    const at = this.ctx.currentTime + (position ? distance / SPEED_OF_SOUND : 0);
+    const level = position ? 1.5 : 1;
+
+    for (const [mult, gain] of [[1, 0.2], [1.5, 0.13], [2, 0.08]]) {
+      this._tone({
+        at, dur: 1.1, type: 'sine',
+        from: 70 * mult, to: 140 * mult, gain: gain * level, out,
+      });
+    }
+    // The wash: a slow filtered swell, no transient at all.
+    this._noise({ at, dur: 1.2, type: 'lowpass', freq: 900, gain: 1.1 * level, out });
+    this._noise({ at: at + 0.1, dur: 0.9, type: 'highpass', freq: 4200, gain: 0.16 * level, out });
+    // The bottom drops out at the end: that's the barrier snapping shut.
+    this._tone({ at: at + 0.55, dur: 0.7, type: 'sine', from: 120, to: 24, gain: 0.6 * level, out });
+  }
+
+  /** A domain collapsing. The same idea, downward and much shorter. */
+  domainClose(position = null, distance = 0) {
+    if (!this.ctx) return;
+    const out = this._dest(position);
+    const at = this.ctx.currentTime + (position ? distance / SPEED_OF_SOUND : 0);
+    this._tone({ at, dur: 0.45, type: 'sine', from: 180, to: 50, gain: 0.22, out });
+    this._noise({ at, dur: 0.4, type: 'lowpass', freq: 600, gain: 0.5, out });
+  }
+
+  /** Boogie Woogie: the clap, then the displacement. */
+  teleport(position = null, distance = 0) {
+    if (!this.ctx) return;
+    const out = this._dest(position);
+    const at = this.ctx.currentTime + (position ? distance / SPEED_OF_SOUND : 0);
+    const level = position ? 1.5 : 1;
+
+    // The clap is the one percussive cursed sound, because it IS a clap.
+    this._noise({ at, dur: 0.04, type: 'bandpass', freq: 2000, q: 1.2, gain: 1.6 * level, out });
+    this._tone({ at: at + 0.01, dur: 0.18, type: 'sine', from: 900, to: 300, gain: 0.12 * level, out });
+    this._tone({ at: at + 0.01, dur: 0.18, type: 'sine', from: 300, to: 900, gain: 0.09 * level, out });
+  }
+
+  /** Infinity refusing a bullet: the sound of nothing arriving. */
+  negate() {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    const out = this.master;
+    this._tone({ at: t, dur: 0.22, type: 'sine', from: 1200, to: 300, gain: 0.14, out });
+    this._noise({ at: t, dur: 0.1, type: 'bandpass', freq: 5200, q: 2.5, gain: 0.5, out });
+  }
+
   /** Grenade striking a surface. */
   bounce(position = null, distance = 0) {
     if (!this.ctx) return;

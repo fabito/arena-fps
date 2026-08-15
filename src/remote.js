@@ -19,7 +19,9 @@
 // ---------------------------------------------------------------------------
 
 import * as THREE from 'three';
-import { PLAYER, INTERP_DELAY_MS, FLAG, WEAPON_ORDER, WEAPONS } from './shared.js';
+import {
+  PLAYER, INTERP_DELAY_MS, FLAG, weaponFromCode, getSorcerer,
+} from './shared.js';
 
 /**
  * Rough silhouette per weapon: [length, thickness]. Enough for you to tell at a
@@ -27,6 +29,7 @@ import { PLAYER, INTERP_DELAY_MS, FLAG, WEAPON_ORDER, WEAPONS } from './shared.j
  * which is real tactical information.
  */
 const GUN_SHAPE = {
+  cursedtool: [0.62, 0.07],
   rifle:   [0.72, 0.09],
   smg:     [0.46, 0.085],
   shotgun: [0.8, 0.11],
@@ -50,6 +53,12 @@ export class RemotePlayer {
     this.name = info.name;
     this.color = new THREE.Color(info.color);
     this.scene = scene;
+
+    /**
+     * Which sorcerer they're playing. Never in the 20Hz snapshot: it changes
+     * once per life at most, so it rides on JOIN / INIT / SORCERER instead.
+     */
+    this.sorcerer = getSorcerer(info.sorc);
 
     this.dead = false;
     /** @type {{t:number,x:number,y:number,z:number,yaw:number,pitch:number,flags:number}[]} */
@@ -124,7 +133,41 @@ export class RemotePlayer {
     // Now that both gun and muzzle exist, size them for the default weapon.
     this.setWeaponSlot(1);
 
-    this.nameplate = makeNameplate(this.name, this.color);
+    // --- cursed energy aura ---
+    // Off until a snapshot flag says their domain is open or an ultimate is
+    // running. It's the tell that the person in front of you is about to be much
+    // more dangerous than they were a second ago, so it has to be visible from
+    // across the map.
+    this.aura = new THREE.Sprite(new THREE.SpriteMaterial({
+      color: this.sorcerer.color,
+      transparent: true, opacity: 0,
+      blending: THREE.AdditiveBlending, depthWrite: false,
+    }));
+    this.aura.position.y = PLAYER.height * 0.55;
+    this.aura.scale.setScalar(2.6);
+    this.group.add(this.aura);
+    this._auraTarget = 0;
+
+    this.nameplate = makeNameplate(this.name, this.color, this.sorcerer);
+    this.nameplate.position.y = PLAYER.height + 0.42;
+    this.group.add(this.nameplate);
+  }
+
+  /**
+   * They picked (or re-picked) a character. Rebuilds the nameplate, because the
+   * sorcerer's name is drawn into its canvas texture.
+   */
+  setSorcerer(id) {
+    const next = getSorcerer(id);
+    if (next === this.sorcerer) return;
+    this.sorcerer = next;
+
+    this.aura.material.color.set(next.color);
+
+    this.group.remove(this.nameplate);
+    this.nameplate.material.map.dispose();
+    this.nameplate.material.dispose();
+    this.nameplate = makeNameplate(this.name, this.color, next);
     this.nameplate.position.y = PLAYER.height + 0.42;
     this.group.add(this.nameplate);
   }
@@ -140,11 +183,16 @@ export class RemotePlayer {
     if (this.buffer.length > MAX_BUFFER) this.buffer.shift();
   }
 
-  /** @param {number} slot 1-based weapon slot from the snapshot */
-  setWeaponSlot(slot) {
-    if (slot === this.weaponSlot) return;
-    this.weaponSlot = slot;
-    const id = WEAPON_ORDER.find((k) => WEAPONS[k].slot === slot) ?? 'rifle';
+  /**
+   * @param {number} code 1-based index into WEAPON_ORDER, from the snapshot.
+   *
+   * A global code rather than the shooter's slot number, because slots are
+   * per-sorcerer now: their "1" and our "1" are different weapons.
+   */
+  setWeaponSlot(code) {
+    if (code === this.weaponSlot) return;
+    this.weaponSlot = code;
+    const id = weaponFromCode(code);
     const [len, thick] = GUN_SHAPE[id] ?? GUN_SHAPE.rifle;
     this.gun.scale.set(thick, thick * 1.4, len);
     this.gun.position.set(0.24, -0.16, -len / 2 - 0.02);
@@ -212,6 +260,16 @@ export class RemotePlayer {
     const firing = !!(state.flags & FLAG.FIRING);
     this.muzzle.intensity = firing ? 7 : Math.max(0, this.muzzle.intensity - dt * 40);
 
+    // Aura: fade in and out rather than snapping, and pulse while it's up.
+    const lit = !!(state.flags & (FLAG.DOMAIN | FLAG.EMPOWERED));
+    this._auraTarget = lit ? 0.55 : 0;
+    const m = this.aura.material;
+    m.opacity += (this._auraTarget - m.opacity) * (1 - Math.exp(-7 * dt));
+    if (m.opacity > 0.01) {
+      const pulse = 1 + Math.sin(now * 0.007) * 0.09;
+      this.aura.scale.setScalar(2.6 * pulse);
+    }
+
     // Nameplates always face the viewer. Sprites do this for free.
     // Fade distant ones so a crowded arena doesn't turn into a wall of text.
   }
@@ -230,7 +288,7 @@ export class RemotePlayer {
     // nameplate fills half the sniper scope.
     scale *= Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) / BASE_FOV_TAN;
 
-    this.nameplate.scale.set(scale * 1.9, scale * 0.5, 1);
+    this.nameplate.scale.set(scale * 1.9, scale * 0.6, 1);
   }
 
   /** Meshes hitscan rays should test against. */
@@ -254,21 +312,30 @@ export class RemotePlayer {
 // Nameplate: text rendered to a canvas, used as a sprite texture.
 // Cheaper and sharper than any 3D text geometry, and always camera-facing.
 // ---------------------------------------------------------------------------
-function makeNameplate(name, color) {
+function makeNameplate(name, color, sorcerer) {
   const canvas = document.createElement('canvas');
   canvas.width = 256;
-  canvas.height = 64;
+  canvas.height = 80;
   const ctx = canvas.getContext('2d');
 
   ctx.fillStyle = 'rgba(8,12,17,0.62)';
-  roundRect(ctx, 6, 10, 244, 44, 9);
+  roundRect(ctx, 6, 8, 244, 60, 9);
   ctx.fill();
 
-  ctx.font = 'bold 30px ui-monospace, Menlo, monospace';
+  ctx.font = 'bold 28px ui-monospace, Menlo, monospace';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = `#${color.getHexString()}`;
-  ctx.fillText(name.slice(0, 14), 128, 33);
+  ctx.fillText(name.slice(0, 14), 128, 28);
+
+  // Second line: which sorcerer, in the sorcerer's own colour. Knowing you're
+  // looking at Sukuna rather than Megumi changes what you do next, so it belongs
+  // on the nameplate and not only in the scoreboard.
+  if (sorcerer) {
+    ctx.font = '600 17px ui-monospace, Menlo, monospace';
+    ctx.fillStyle = sorcerer.color;
+    ctx.fillText(sorcerer.name, 128, 54);
+  }
 
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
@@ -281,7 +348,7 @@ function makeNameplate(name, color) {
     depthWrite: false,
   }));
   sprite.renderOrder = 999;
-  sprite.scale.set(1.9, 0.48, 1);
+  sprite.scale.set(1.9, 0.6, 1);
   return sprite;
 }
 

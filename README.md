@@ -4,6 +4,14 @@ A browser multiplayer first-person shooter. Free-for-all deathmatch, WASD +
 mouse look, hitscan rifle, respawns, a live scoreboard, and four maps in
 rotation with an in-game vote.
 
+Six playable sorcerers from **Jujutsu Kaisen**, each with a passive, a cursed
+technique on <kbd>E</kbd>, a domain expansion on <kbd>F</kbd>, and their own
+two-weapon loadout.
+
+![the roster](shots/select.png)
+
+![Malevolent Shrine](shots/domain-shrine.png)
+
 ![screenshot](shots/screenshot.png)
 
 ![sniper scope](shots/weapons-scope.png)
@@ -91,11 +99,20 @@ Match tuning works the same as locally, via `.env` or `-e`: `MAP`,
 
 ## What's implemented
 
+- **Six sorcerers** — Gojo, Sukuna, Megumi, Nobara, Maki, Todo. A passive, a
+  cursed technique (`E`), a domain expansion (`F`) and a restricted loadout each;
+  chosen on the deploy menu and swappable at respawn with `1`–`6`
+- **Cursed energy** — one meter pays for both buttons, so spamming your technique
+  delays your domain. Maki has no cursed energy at all: her meter is momentum,
+  and it only fills by fighting
+- **Domains** — sure-hit damage through walls, blindness, slows, self-buffs,
+  summons, and a map-wide delayed strike; announced to the whole server
 - **Movement** — WASD, sprint, jump with coyote time and input buffering,
   gravity, AABB collision, and a small step-up for stairs (no wall climbing)
 - **Mouse look** — Pointer Lock with raw (unaccelerated) input where available
-- **Six weapons** — rifle, SMG, shotgun, sniper, rocket launcher, grenades;
-  slots `1`–`6`, mouse wheel to cycle, `Q` for last used
+- **Seven weapons** — cursed tool (melee), rifle, SMG, shotgun, sniper, rocket
+  launcher, grenades. You carry two: your sorcerer's, on slots `1`–`2`, mouse
+  wheel to cycle, `Q` for last used
 - **Range falloff** — per-weapon damage curves, so a shotgun is lethal up close
   and useless far away
 - **Sniper scope** — right-click to zoom (FOV 85→20), 75× tighter spread, slower
@@ -121,6 +138,9 @@ index.html      importmap + HUD markup + all CSS
 server.js       static file server + WebSocket relay + round/map ownership
 src/
   shared.js     constants used by BOTH client and server; re-exports maps/
+                and sorcerers/
+  sorcerers.js  the six characters as pure data: passives, techniques, domains
+  cursed.js     the engine that executes them: meter, cooldowns, domains, VFX
   maps/
     common.js   the authoring vocabulary: box, wallX/Z, stairs, quad, defineMap
     arena.js    \
@@ -139,8 +159,10 @@ src/
   main.js       wiring + the frame loop
   assets.js     glTF loader — the swap-in point for real 3D models
 tools/
-  validate-maps.js   static checks on map data (npm run validate)
-  test-rotation.js   drives a live server with two scripted clients
+  validate-maps.js       static checks on map data      (npm run validate)
+  validate-sorcerers.js  static checks on the roster    (npm run validate)
+  test-rotation.js       drives a live server with two scripted clients
+  test-cursed.js         ...and asserts what the server refuses to trust
 ```
 
 Read them in that order; `shared.js` first and `main.js` last.

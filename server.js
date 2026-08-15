@@ -26,9 +26,11 @@ import { WebSocketServer } from 'ws';
 
 import {
   MSG, COLORS, TICK_MS, TICK_HZ, RESPAWN_MS, PROTOCOL_VERSION, MATCH,
-  MAX_HIT_DAMAGE, MIN_SHOT_INTERVAL_MS, MAX_WEAPON_RANGE,
+  MAX_HIT_DAMAGE, MIN_SHOT_INTERVAL_MS, MAX_WEAPON_RANGE, MAX_CURSE_DISTANCE,
+  maxHitDamageFor, weaponCode,
   MAP_ORDER, DEFAULT_MAP_ID, isMapId, getMap,
   voteCandidates, pickSpawn, assignSpawns,
+  SORCERER_ORDER, DEFAULT_SORCERER_ID, isSorcererId, getSorcerer, CURSED,
 } from './src/shared.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -126,6 +128,7 @@ const httpServer = http.createServer(async (req, res) => {
  * @property {boolean} dead
  * @property {number} kills
  * @property {number} deaths
+ * @property {string} sorc    - sorcerer id (see src/sorcerers.js)
  * @property {boolean} ready   - has sent HELLO
  * @property {number} lastSeen
  */
@@ -278,23 +281,33 @@ function resolveVote() {
 
 const wss = new WebSocketServer({ server: httpServer });
 
+// `type` is spread LAST in both of these, so a payload field of the same name
+// can never replace the message type. See the long note on send() in net.js:
+// getting this order wrong is what stopped rockets and grenades from ever being
+// relayed to other clients.
 function send(ws, type, data) {
   if (ws.readyState !== ws.OPEN) return;
-  ws.send(JSON.stringify({ type, ...data }));
+  ws.send(JSON.stringify({ ...data, type }));
 }
 
 function broadcast(type, data, exceptId = null) {
-  const payload = JSON.stringify({ type, ...data });
+  const payload = JSON.stringify({ ...data, type });
   for (const c of clients.values()) {
     if (c.id === exceptId || !c.ready) continue;
     if (c.ws.readyState === c.ws.OPEN) c.ws.send(payload);
   }
 }
 
-/** Public view of a player, sent on join / init. */
+/**
+ * Public view of a player, sent on join / init.
+ *
+ * `sorc` rides here and on the SORCERER message rather than in the 20Hz
+ * snapshot: it changes at most once per life, and as a string it would cost more
+ * than everything else in a snapshot row put together.
+ */
 function describe(c) {
   return {
-    id: c.id, name: c.name, color: c.color,
+    id: c.id, name: c.name, color: c.color, sorc: c.sorc,
     pos: c.pos, yaw: c.yaw,
     kills: c.kills, deaths: c.deaths, dead: c.dead,
   };
@@ -303,7 +316,10 @@ function describe(c) {
 function scoreboard() {
   return [...clients.values()]
     .filter((c) => c.ready)
-    .map((c) => ({ id: c.id, name: c.name, color: c.color, kills: c.kills, deaths: c.deaths }))
+    .map((c) => ({
+      id: c.id, name: c.name, color: c.color, sorc: c.sorc,
+      kills: c.kills, deaths: c.deaths,
+    }))
     .sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
 }
 
@@ -326,23 +342,79 @@ function isVec3(v) {
  *   4. Check shooter->target distance vs range     (done)
  *   5. Raycast server-side against OBSTACLES to verify line of sight  (TODO)
  *   6. Keep a ring buffer of past positions and rewind to the shot time (TODO)
+ *
+ * @param {number} [reach] furthest this kind of damage may travel. Techniques
+ *   pass a bigger number than bullets: Resonance is map-wide by design.
  */
-function validateHit(shooter, target, amount) {
+function validateHit(shooter, target, amount, reach = MAX_WEAPON_RANGE * 1.2) {
   if (!shooter || !target) return 0;
   if (shooter.id === target.id) return 0;
   if (shooter.dead || target.dead) return 0;
 
-  // Derived from the weapons table, not hardcoded. The worst honest case is
-  // every shotgun pellet landing as a headshot, or a point-blank rocket.
+  // Derived from the tables, not hardcoded — and narrowed to the character this
+  // client actually picked. The worst honest case is every shotgun pellet landing
+  // as a headshot, or a point-blank rocket, times that sorcerer's own damage
+  // multiplier. So a Gojo claiming Todo's Black Flash numbers gets clamped, and
+  // Todo doesn't.
   if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) return 0;
-  const capped = Math.min(amount, MAX_HIT_DAMAGE);
+  const capped = Math.min(amount, maxHitDamageFor(shooter.sorc), MAX_HIT_DAMAGE);
 
   const dx = shooter.pos[0] - target.pos[0];
   const dy = shooter.pos[1] - target.pos[1];
   const dz = shooter.pos[2] - target.pos[2];
-  if (Math.hypot(dx, dy, dz) > MAX_WEAPON_RANGE * 1.2) return 0;
+  if (Math.hypot(dx, dy, dz) > reach) return 0;
 
   return capped;
+}
+
+// ---------------------------------------------------------------------------
+// Cursed techniques
+//
+// Relayed, not simulated — same as everything else here. So the job is bounding
+// what a message can DO rather than proving it happened:
+//
+//   - status durations are capped at CURSED.maxAfflictMs. Without that, one
+//     modified client could send `blind: 1, ms: 999999` and simply switch
+//     somebody off for the rest of the round.
+//   - a swap carries NO coordinates. We substitute the position we last saw the
+//     caster in, so the message cannot become a teleport-anyone-anywhere
+//     primitive — which would be a far worse cheat than the ones this model
+//     already accepts.
+//   - the channel is rate-limited, because a domain legitimately emits several
+//     of these per second and abuse looks like hundreds.
+// ---------------------------------------------------------------------------
+
+const CURSE_BUDGET = { perSecond: 60, burst: 90 };
+
+/**
+ * Token bucket. It tolerates the burst a domain tick produces — one message per
+ * victim, all in the same millisecond — without tolerating a sustained flood.
+ */
+function allowCurse(client, now) {
+  const elapsed = (now - (client.curseStampedAt || now)) / 1000;
+  client.curseStampedAt = now;
+  client.curseTokens = Math.min(
+    CURSE_BUDGET.burst,
+    (client.curseTokens ?? CURSE_BUDGET.burst) + elapsed * CURSE_BUDGET.perSecond,
+  );
+  if (client.curseTokens < 1) return false;
+  client.curseTokens -= 1;
+  return true;
+}
+
+/** A status effect, clamped into the ranges sorcerers.js says are possible. */
+function sanitizeAfflict(msg) {
+  const out = {};
+  const ms = Number(msg.ms);
+  if (Number.isFinite(ms) && ms > 0) {
+    out.ms = Math.min(ms, CURSED.maxAfflictMs);
+    const blind = Number(msg.blind);
+    const slow = Number(msg.slow);
+    if (Number.isFinite(blind) && blind > 0) out.blind = Math.min(blind, 1);
+    if (Number.isFinite(slow) && slow > 0) out.slow = Math.min(slow, 1);
+    out.tone = msg.tone === 'shadow' ? 'shadow' : 'void';
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -357,6 +429,7 @@ wss.on('connection', (ws, req) => {
     ws,
     name: `Player${id}`,
     color: COLORS[colorCursor++ % COLORS.length],
+    sorc: DEFAULT_SORCERER_ID,
     pos: [0, 0, 0],
     yaw: 0,
     pitch: 0,
@@ -367,7 +440,9 @@ wss.on('connection', (ws, req) => {
     ready: false,
     lastSeen: Date.now(),
     lastShotAt: 0,
-    weapon: 1,
+    weapon: weaponCode('rifle'),
+    curseTokens: CURSE_BUDGET.burst,
+    curseStampedAt: Date.now(),
   };
   clients.set(id, client);
   console.log(`[ws] #${id} connected from ${req.socket.remoteAddress} (${clients.size} online)`);
@@ -392,6 +467,10 @@ wss.on('connection', (ws, req) => {
           return;
         }
         client.name = sanitizeName(msg.name);
+        // An unknown sorcerer id falls back to the default rather than being
+        // rejected: a client from a build with a seventh character should get
+        // the wrong one, not be refused the game.
+        client.sorc = isSorcererId(msg.sorc) ? msg.sorc : DEFAULT_SORCERER_ID;
         const spawn = pickSpawn(activeMap(), livingPositions(client.id));
         client.pos = [...spawn.pos];
         client.yaw = spawn.yaw;
@@ -409,7 +488,25 @@ wss.on('connection', (ws, req) => {
         broadcast(MSG.SCORES, { scores: scoreboard() });
         // A join changes the majority threshold, so everyone's ballot is stale.
         broadcastVotes();
-        console.log(`[ws] #${id} is "${client.name}" on ${activeMap().name}`);
+        console.log(
+          `[ws] #${id} is "${client.name}" as ${getSorcerer(client.sorc).name} on ${activeMap().name}`,
+        );
+        break;
+      }
+
+      /**
+       * A character choice for their next life.
+       *
+       * Only honoured while they are dead, which is the same rule the client
+       * enforces. Allowing it mid-fight would let someone change out from under
+       * the person shooting at them, and would reset cooldowns for free.
+       */
+      case MSG.PICK: {
+        if (!client.ready || !client.dead) return;
+        if (!isSorcererId(msg.sorc) || msg.sorc === client.sorc) return;
+        client.sorc = msg.sorc;
+        broadcast(MSG.SORCERER, { id: client.id, sorc: client.sorc });
+        broadcast(MSG.SCORES, { scores: scoreboard() });
         break;
       }
 
@@ -486,6 +583,75 @@ wss.on('connection', (ws, req) => {
         break;
       }
 
+      /**
+       * One victim of a cursed technique: damage, a status effect, a swap, or
+       * any combination. The victim applies all of it to itself.
+       */
+      case MSG.CURSE: {
+        if (!client.ready || client.dead) return;
+        const target = clients.get(msg.target);
+        if (!target || !target.ready || target.dead) return;
+        if (!allowCurse(client, Date.now())) return;
+
+        const out = { by: client.id, ...sanitizeAfflict(msg) };
+
+        if (msg.amount !== undefined) {
+          // MAX_CURSE_DISTANCE, not weapon range: a domain reaches much further
+          // than a bullet, and Resonance reaches across the whole map.
+          const amount = validateHit(client, target, msg.amount, MAX_CURSE_DISTANCE);
+          if (amount) out.amount = amount;
+        }
+        if (isVec3(msg.push)) out.push = msg.push;
+
+        // Boogie Woogie. THE CASTER'S POSITION COMES FROM US, not from them.
+        if (msg.swap === true) {
+          const gap = Math.hypot(
+            client.pos[0] - target.pos[0],
+            client.pos[1] - target.pos[1],
+            client.pos[2] - target.pos[2],
+          );
+          if (gap <= MAX_CURSE_DISTANCE) out.tp = client.pos;
+        }
+
+        // Nothing survived validation: don't spend a frame on an empty message.
+        if (out.amount === undefined && out.tp === undefined && out.ms === undefined) return;
+
+        send(target.ws, MSG.AFFLICTED, out);
+        break;
+      }
+
+      // Cosmetic relay for an instant technique — the slash everyone else sees.
+      case MSG.TECHNIQUE: {
+        if (!client.ready || client.dead) return;
+        if (!isVec3(msg.o) || !isVec3(msg.d)) return;
+        if (!allowCurse(client, Date.now())) return;
+        broadcast(MSG.TECHNIQUE, {
+          by: client.id,
+          sorc: isSorcererId(msg.sorc) ? msg.sorc : client.sorc,
+          tech: typeof msg.tech === 'string' ? msg.tech.slice(0, 16) : 'cleave',
+          o: msg.o, d: msg.d,
+        }, id);
+        break;
+      }
+
+      // A domain opening or closing. Everyone needs this: the dome is drawn on
+      // every client, and the announcement is half the point of a domain.
+      case MSG.DOMAIN: {
+        if (!client.ready) return;
+        const open = msg.open === true;
+        if (open && !isVec3(msg.p)) return;
+        broadcast(MSG.DOMAIN, {
+          by: client.id,
+          sorc: isSorcererId(msg.sorc) ? msg.sorc : client.sorc,
+          open,
+          p: open ? msg.p : undefined,
+        }, id);
+        if (open) {
+          console.log(`[game] ${client.name} opened ${getSorcerer(client.sorc).domain.name}`);
+        }
+        break;
+      }
+
       // --- projectiles -----------------------------------------------------
       // Pure relay. The owner simulates and detonates; everyone else renders a
       // copy for visuals and discards it when EXPLOSION arrives.
@@ -493,9 +659,11 @@ wss.on('connection', (ws, req) => {
         if (!client.ready || client.dead) return;
         if (!isVec3(msg.o) || !isVec3(msg.v)) return;
         if (typeof msg.pid !== 'string' || msg.pid.length > 32) return;
-        if (typeof msg.type !== 'string' || msg.type.length > 16) return;
+        // `k`, the projectile kind. It used to be called `type`, which collided
+        // with the message envelope and meant this case never matched at all.
+        if (typeof msg.k !== 'string' || msg.k.length > 16) return;
         broadcast(MSG.PROJECTILE, {
-          pid: msg.pid, type: msg.type, o: msg.o, v: msg.v, by: client.id,
+          pid: msg.pid, k: msg.k, o: msg.o, v: msg.v, by: client.id,
         }, id);
         break;
       }
@@ -506,7 +674,7 @@ wss.on('connection', (ws, req) => {
         if (typeof msg.pid !== 'string' || msg.pid.length > 32) return;
         broadcast(MSG.EXPLOSION, {
           pid: msg.pid, p: msg.p, by: client.id,
-          type: typeof msg.type === 'string' ? msg.type.slice(0, 16) : 'rocket',
+          k: typeof msg.k === 'string' ? msg.k.slice(0, 16) : 'rocket',
         }, id);
         break;
       }
@@ -656,6 +824,7 @@ httpServer.listen(PORT, HOST, () => {
   Network: http://${localIPv4() ?? 'your-ip'}:${PORT}
 
   Map:     ${activeMap().name}  (${MAP_ORDER.length} in rotation: ${MAP_ORDER.join(', ')})
+  Cast:    ${SORCERER_ORDER.map((s) => getSorcerer(s).name).join(', ')}
   Rules:   first to ${RULES.scoreLimit} kills, or ${Math.round(RULES.roundMs / 60_000)} min
 
   Open two tabs (or two machines on the same wifi) to test multiplayer.

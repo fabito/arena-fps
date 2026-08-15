@@ -8,7 +8,7 @@
 // wire. Everything game-shaped lives in main.js.
 // ---------------------------------------------------------------------------
 
-import { MSG, PROTOCOL_VERSION, TICK_MS } from './shared.js';
+import { MSG, PROTOCOL_VERSION, TICK_MS, weaponCode } from './shared.js';
 
 export class Net {
   constructor() {
@@ -126,25 +126,42 @@ export class Net {
     }
   }
 
+  /**
+   * Frame and send one message.
+   *
+   * `type` is spread LAST, so the envelope always wins. That is not a style
+   * choice — it is a bug fix. With `{ type, ...data }`, any payload carrying its
+   * own `type` field silently replaced the message type: PROJECTILE messages
+   * went out as `{type:'rocket'}` and EXPLOSION as `{type:'grenade'}`, the
+   * server matched neither case, and no other client ever saw a rocket fly or
+   * heard a grenade go off. The damage still landed, because that travels as a
+   * HIT, which is exactly why it went unnoticed.
+   *
+   * The payloads were renamed to `k` as well (see MSG in shared.js); this
+   * ordering makes the whole class of collision impossible rather than just
+   * fixing the two cases we know about.
+   */
   send(type, data = {}) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    this.ws.send(JSON.stringify({ type, ...data }));
+    this.ws.send(JSON.stringify({ ...data, type }));
   }
 
-  hello(name) {
-    this.send(MSG.HELLO, { name, protocol: PROTOCOL_VERSION });
+  hello(name, sorc) {
+    this.send(MSG.HELLO, { name, protocol: PROTOCOL_VERSION, sorc });
   }
 
   /**
    * Upload our position at most once per tick. Called every frame; the rate
    * limit lives here so callers don't have to think about it.
    */
-  sendState(player, flags, now = performance.now(), weaponSlot = 1) {
+  sendState(player, flags, now = performance.now(), weaponId = 'rifle') {
     if (now - this._lastStateSent < TICK_MS) return;
     this._lastStateSent = now;
 
     this.send(MSG.STATE, {
-      w: weaponSlot,
+      // A GLOBAL weapon code, not our slot number: slots are per-sorcerer, so
+      // "slot 1" means nothing to the client that has to draw our weapon.
+      w: weaponCode(weaponId),
       // Two decimals is ~1cm of precision. Nobody can see the difference and
       // it roughly halves the payload versus full float precision.
       p: [r2(player.position.x), r2(player.position.y), r2(player.position.z)],
@@ -176,6 +193,44 @@ export class Net {
 
   reportDeath(killerId, headshot) {
     this.send(MSG.DIED, { by: killerId, headshot });
+  }
+
+  /**
+   * One victim of a cursed technique: damage, status, or a Boogie Woogie swap.
+   *
+   * Note what is NOT sent for a swap: any coordinates. The server substitutes
+   * the position it last saw us in, so this message cannot be turned into a
+   * teleport-anyone-anywhere primitive.
+   */
+  curse(victim) {
+    this.send(MSG.CURSE, {
+      target: victim.id,
+      amount: victim.amount,
+      blind: victim.blind,
+      slow: victim.slow,
+      ms: victim.ms,
+      tone: victim.tone,
+      push: victim.push,
+      swap: victim.swap || undefined,
+    });
+  }
+
+  /** Cosmetic relay so everyone else can see and hear an instant technique. */
+  technique(sorc, tech, origin, dir) {
+    this.send(MSG.TECHNIQUE, {
+      sorc, tech,
+      o: origin.map(r2),
+      d: dir.map(r3),
+    });
+  }
+
+  domain(sorc, open, at = null) {
+    this.send(MSG.DOMAIN, { sorc, open, p: at ? at.map(r2) : undefined });
+  }
+
+  /** Choose the sorcerer for our next life. */
+  pick(sorc) {
+    this.send(MSG.PICK, { sorc });
   }
 
   close() {

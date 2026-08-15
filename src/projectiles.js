@@ -84,7 +84,7 @@ export class ProjectileSystem {
     if (def.trail) {
       // A rocket needs to be visible coming at you. A point light does more for
       // that than any particle system.
-      proj.light = new THREE.PointLight(0xffa040, 6, 12, 2);
+      proj.light = new THREE.PointLight(def.glow ?? 0xffa040, 6, 12, 2);
       mesh.add(proj.light);
     }
 
@@ -112,6 +112,30 @@ export class ProjectileSystem {
       // --- integrate ------------------------------------------------------
       if (def.gravity) proj.velocity.y -= def.gravity * dt;
 
+      // --- homing ---------------------------------------------------------
+      // Shikigami hunt. The turn rate is deliberately low: a summon you cannot
+      // outmanoeuvre is not a projectile, it's a delayed death sentence.
+      //
+      // Every client steers its own copy and can pick a different target, so two
+      // players may briefly see a dog chasing different people. The owner's
+      // EXPLOSION message settles it, exactly as it does for a rocket.
+      if (def.homing) {
+        const prey = this._nearestTarget(proj, def.homing.range, remotes, localPlayer, localId);
+        if (prey) {
+          const want = prey.clone().sub(proj.position).normalize();
+          const have = proj.velocity.clone().normalize();
+          // Rotate `have` toward `want` by at most turn*dt radians.
+          const angle = Math.acos(THREE.MathUtils.clamp(have.dot(want), -1, 1));
+          if (angle > 1e-3) {
+            const axis = have.clone().cross(want).normalize();
+            if (Number.isFinite(axis.x)) {
+              have.applyAxisAngle(axis, Math.min(angle, def.homing.turn * dt));
+              proj.velocity.copy(have.multiplyScalar(def.speed));
+            }
+          }
+        }
+      }
+
       const step = proj.velocity.clone().multiplyScalar(dt);
       const travel = step.length();
 
@@ -125,7 +149,11 @@ export class ProjectileSystem {
 
         const surface = this._hitWorld(proj.position, def.radius);
         if (surface) {
-          if (def.fuseMs) {
+          // `bounce`, NOT `fuseMs`, decides this. They used to be the same test
+          // because the grenade was the only fused projectile in the game; a
+          // Divine Dog has a 4.2s fuse AND must explode on contact, and under
+          // the old test it bounced off walls forever instead.
+          if (def.bounce) {
             // Grenades bounce and keep their fuse running.
             this._bounce(proj, surface);
             if (audio && proj.velocity.length() > 2.5) {
@@ -136,15 +164,21 @@ export class ProjectileSystem {
           }
         }
 
-        // Direct player impact (rockets only — grenades bounce off people too,
-        // but treating them as solid adds little and costs consistency).
-        if (!hit && !def.fuseMs) {
+        // Direct player impact (anything that doesn't bounce — grenades bounce
+        // off people too, but treating them as solid adds little and costs
+        // consistency).
+        if (!hit && !def.bounce) {
           const target = this._hitPlayer(proj.position, def.radius, remotes, localPlayer, localId, proj.owner);
           if (target) hit = { reason: 'player', target };
         }
       }
 
       proj.mesh.position.copy(proj.position);
+      // Point non-spherical projectiles the way they're going. Homing ones have
+      // to do this every frame, because their direction changes.
+      if (def.homing || proj.type === 'nail') {
+        proj.mesh.lookAt(proj.position.clone().add(proj.velocity));
+      }
       if (proj.type === 'grenade') {
         // Tumble, so a bouncing grenade reads as a physical object.
         proj.mesh.rotation.x += dt * 9;
@@ -189,6 +223,30 @@ export class ProjectileSystem {
       return new THREE.Vector3(0, 0, 1);
     }
     return null;
+  }
+
+  /**
+   * Centre-mass of the nearest thing a homing projectile should chase, skipping
+   * its own owner. Returns a Vector3 or null.
+   */
+  _nearestTarget(proj, range, remotes, localPlayer, localId) {
+    let best = null;
+    let bestDist = range;
+
+    const consider = (pos, id) => {
+      if (id === proj.owner) return;
+      const centre = pos.clone();
+      centre.y += PLAYER.height * 0.55;
+      const d = centre.distanceTo(proj.position);
+      if (d < bestDist) { bestDist = d; best = centre; }
+    };
+
+    for (const r of remotes) {
+      if (r.dead) continue;
+      consider(r.group.position, r.id);
+    }
+    if (!localPlayer.dead) consider(localPlayer.position, localId);
+    return best;
   }
 
   _hitPlayer(pos, radius, remotes, localPlayer, localId, ownerId) {
@@ -240,7 +298,7 @@ export class ProjectileSystem {
     const ex = proj.def.explosion;
     const at = proj.position.clone();
 
-    this.spawnExplosionEffect(at, ex.radius);
+    this.spawnExplosionEffect(at, ex.radius, proj.def.glow ?? 0xffa050);
     if (audio) {
       audio.explosion(at.toArray(), at.distanceTo(localPlayer.eyePosition));
     }
@@ -265,8 +323,18 @@ export class ProjectileSystem {
       centre.y += PLAYER.height * 0.55;
       const info = this._splash(at, centre, ex);
       if (info) {
+        // `selfMultiplier: 0` has to mean ZERO, so the `Math.max(1, ...)` floor
+        // must not apply to it. That floor exists so a glancing 0.4 still
+        // registers, but combined with a 0 multiplier it silently chipped 1
+        // damage off Gojo every time he used Red — the one technique whose whole
+        // premise is that Infinity means it cannot hurt him.
+        //
+        // The knockback is kept either way. That is what makes Red a movement
+        // tool as well as a weapon, exactly like a rocket jump.
         self = {
-          damage: Math.max(1, Math.round(info.damage * ex.selfMultiplier)),
+          damage: ex.selfMultiplier > 0
+            ? Math.max(1, Math.round(info.damage * ex.selfMultiplier))
+            : 0,
           push: info.push,
         };
       }
@@ -321,7 +389,7 @@ export class ProjectileSystem {
       disposeTree(proj.mesh);
     }
     const def = PROJECTILES[type] ?? PROJECTILES.rocket;
-    this.spawnExplosionEffect(toVec(at), def.explosion.radius);
+    this.spawnExplosionEffect(toVec(at), def.explosion.radius, def.glow ?? 0xffa050);
     return def;
   }
 
@@ -331,6 +399,29 @@ export class ProjectileSystem {
 
   _buildMesh(type) {
     const s = this._shared;
+    const def = PROJECTILES[type];
+
+    // Cursed techniques: an additive glow with a solid core. Deliberately not
+    // shaded — cursed energy emits light, it doesn't reflect the map's sun.
+    if (type === 'red' || type === 'divinedog') {
+      const g = new THREE.Group();
+      const core = new THREE.Mesh(s.orbGeo, s.orbMat(def.glow));
+      core.scale.setScalar(def.scale ?? 1);
+      g.add(core);
+      const halo = new THREE.Sprite(s.haloMat(def.glow));
+      halo.scale.setScalar((def.scale ?? 1) * 1.5);
+      g.add(halo);
+      // A dog is a shape, not a ball: stretch it along its direction of travel.
+      if (type === 'divinedog') core.scale.z *= 2.4;
+      return g;
+    }
+
+    if (type === 'nail') {
+      const m = new THREE.Mesh(s.nailGeo, s.nailMat);
+      m.rotation.x = Math.PI / 2; // cylinders are built along +Y
+      return m;
+    }
+
     if (type === 'rocket') {
       const g = new THREE.Group();
       const body = new THREE.Mesh(s.rocketBody, s.rocketMat);
@@ -345,15 +436,16 @@ export class ProjectileSystem {
     return new THREE.Mesh(s.grenadeBody, s.grenadeMat);
   }
 
-  spawnExplosionEffect(at, radius) {
+  spawnExplosionEffect(at, radius, color = 0xffa050) {
     // Expanding additive shell + a bright flash light. Two cheap objects read as
     // an explosion far better than a big particle budget.
     const shell = new THREE.Mesh(this._shared.boomGeo, this._shared.boomMat.clone());
+    shell.material.color.set(color);
     shell.position.copy(at);
     shell.scale.setScalar(0.4);
     this.scene.add(shell);
 
-    const light = new THREE.PointLight(0xffb050, 40, radius * 4, 2);
+    const light = new THREE.PointLight(color, 40, radius * 4, 2);
     light.position.copy(at);
     this.scene.add(light);
 
@@ -413,7 +505,30 @@ export class ProjectileSystem {
 // Geometry and materials shared across every projectile instance. Creating
 // these per rocket would churn GPU buffers for no reason.
 function buildSharedAssets() {
+  // Materials are cached per glow colour, not created per projectile. Two dogs
+  // in flight share one material; nothing here needs disposing when they die.
+  const orbCache = new Map();
+  const haloCache = new Map();
+
   return {
+    orbMat(color) {
+      if (!orbCache.has(color)) {
+        orbCache.set(color, new THREE.MeshBasicMaterial({
+          color, transparent: true, opacity: 0.95,
+          blending: THREE.AdditiveBlending, depthWrite: false,
+        }));
+      }
+      return orbCache.get(color);
+    },
+    haloMat(color) {
+      if (!haloCache.has(color)) {
+        haloCache.set(color, new THREE.SpriteMaterial({
+          color, transparent: true, opacity: 0.55,
+          blending: THREE.AdditiveBlending, depthWrite: false,
+        }));
+      }
+      return haloCache.get(color);
+    },
     rocketBody: new THREE.CylinderGeometry(0.075, 0.075, 0.42, 8),
     rocketMat: new THREE.MeshStandardMaterial({ color: 0xd8d2c4, roughness: 0.5, metalness: 0.3 }),
     grenadeBody: new THREE.IcosahedronGeometry(0.13, 0),
@@ -421,6 +536,12 @@ function buildSharedAssets() {
     flameMat: new THREE.SpriteMaterial({
       color: 0xffb060, transparent: true, opacity: 0.9,
       blending: THREE.AdditiveBlending, depthWrite: false,
+    }),
+    orbGeo: new THREE.SphereGeometry(0.2, 12, 10),
+    nailGeo: new THREE.CylinderGeometry(0.035, 0.008, 0.5, 6),
+    nailMat: new THREE.MeshStandardMaterial({
+      color: 0xffd166, roughness: 0.35, metalness: 0.7,
+      emissive: 0x6a3d00, emissiveIntensity: 0.6,
     }),
     boomGeo: new THREE.SphereGeometry(1, 16, 12),
     boomMat: new THREE.MeshBasicMaterial({
